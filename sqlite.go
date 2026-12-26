@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/shopspring/decimal"
 )
 
 const schemaSQL = `
@@ -35,7 +36,7 @@ CREATE TABLE IF NOT EXISTS transaction_line (
 	id BLOB PRIMARY KEY,
 	transaction_id BLOB NOT NULL,
 	account_id BLOB NOT NULL,
-	amount_cents INTEGER NOT NULL,
+	amount TEXT NOT NULL,
 	note TEXT,
 	FOREIGN KEY (transaction_id) REFERENCES transaction(id) ON DELETE CASCADE,
 	FOREIGN KEY (account_id) REFERENCES account(id)
@@ -67,7 +68,7 @@ type TransactionLine struct {
 	ID            uuid.UUID
 	TransactionID uuid.UUID
 	AccountID     uuid.UUID
-	AmountCents   int64
+	Amount        decimal.Decimal
 	Note          string
 }
 
@@ -207,7 +208,7 @@ func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Accoun
 }
 
 // AddTransactions groups lines by TransactionID (creating a new UUID if missing),
-// verifies double-entry balance (sum of AmountCents == 0 per transaction), and
+// verifies double-entry balance (sum of Amount == 0 per transaction), and
 // writes all transactions + lines atomically.
 func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([]Transaction, error) {
 	if len(lines) == 0 {
@@ -248,12 +249,12 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 
 	for _, txID := range order {
 		txLines := grouped[txID]
-		var sum int64
+		sum := decimal.Zero
 		for _, l := range txLines {
-			sum += l.AmountCents
+			sum = sum.Add(l.Amount)
 		}
-		if sum != 0 {
-			return nil, fmt.Errorf("transaction %s is unbalanced: sum=%d", txID, sum)
+		if !sum.IsZero() {
+			return nil, fmt.Errorf("transaction %s is unbalanced: sum=%s", txID, sum.String())
 		}
 
 		head := txLines[0].Transaction
@@ -278,9 +279,9 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 		for _, l := range txLines {
 			_, err := txDB.ExecContext(
 				ctx,
-				`INSERT INTO transaction_line (id, transaction_id, account_id, amount_cents, note)
+				`INSERT INTO transaction_line (id, transaction_id, account_id, amount, note)
 				 VALUES (?, ?, ?, ?, ?)`,
-				l.ID[:], txID[:], l.AccountID[:], l.AmountCents, l.Note,
+				l.ID[:], txID[:], l.AccountID[:], l.Amount.String(), l.Note,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("insert line %s: %w", l.ID, err)
@@ -314,7 +315,7 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 	query := `
 		SELECT DISTINCT
 			t.id, t.ref, t.description, t.datetime_ms,
-			l.id, l.transaction_id, l.account_id, l.amount_cents, l.note,
+			l.id, l.transaction_id, l.account_id, l.amount, l.note,
 			a.id, a.name, a.parent_id, a.datetime_ms
 		FROM transaction t
 		JOIN transaction_line l ON l.transaction_id = t.id
@@ -352,16 +353,21 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 
 	for rows.Next() {
 		var tIDBytes, lIDBytes, lTxIDBytes, lAccIDBytes, aIDBytes, aParentBytes []byte
-		var ref, desc, note sql.NullString
-		var tMS, amount, aMS int64
+		var ref, desc, note, amountStr sql.NullString
+		var tMS, aMS int64
 		var accName sql.NullString
 
 		if err := rows.Scan(
 			&tIDBytes, &ref, &desc, &tMS,
-			&lIDBytes, &lTxIDBytes, &lAccIDBytes, &amount, &note,
+			&lIDBytes, &lTxIDBytes, &lAccIDBytes, &amountStr, &note,
 			&aIDBytes, &accName, &aParentBytes, &aMS,
 		); err != nil {
 			return nil, fmt.Errorf("scan transaction row: %w", err)
+		}
+
+		amount, err := decimal.NewFromString(amountStr.String)
+		if err != nil {
+			return nil, fmt.Errorf("parse amount %q: %w", amountStr.String, err)
 		}
 
 		tID, _ := uuid.FromBytes(tIDBytes)
@@ -396,7 +402,7 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 			ID:            lID,
 			TransactionID: lTxID,
 			AccountID:     lAccID,
-			AmountCents:   amount,
+			Amount:        amount,
 			Note:          note.String,
 			Transaction:   *tx,
 			Account:       acc,
@@ -422,7 +428,7 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 
 	txRows, err := s.db.QueryContext(
 		ctx,
-		`SELECT t.ref, t.description, l.account_id, l.amount_cents, l.note
+		`SELECT t.ref, t.description, l.account_id, l.amount, l.note
 		 FROM transaction t
 		 JOIN transaction_line l ON l.transaction_id = t.id
 		 WHERE t.id = ?`,
@@ -438,11 +444,14 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 	revID := uuid.New()
 
 	for txRows.Next() {
-		var ref, desc, note sql.NullString
+		var ref, desc, note, amountStr sql.NullString
 		var accBytes []byte
-		var amount int64
-		if err := txRows.Scan(&ref, &desc, &accBytes, &amount, &note); err != nil {
+		if err := txRows.Scan(&ref, &desc, &accBytes, &amountStr, &note); err != nil {
 			return Transaction{}, fmt.Errorf("scan reversal line: %w", err)
+		}
+		amount, err := decimal.NewFromString(amountStr.String)
+		if err != nil {
+			return Transaction{}, fmt.Errorf("parse amount %q: %w", amountStr.String, err)
 		}
 		origRef = ref.String
 		accID, err := uuid.FromBytes(accBytes)
@@ -453,7 +462,7 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 			ID:            uuid.New(),
 			TransactionID: revID,
 			AccountID:     accID,
-			AmountCents:   -amount,
+			Amount:        amount.Neg(),
 			Note:          note.String,
 			Transaction: Transaction{
 				ID:          revID,
@@ -476,3 +485,22 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 	}
 	return created[0], nil
 }
+
+// Usage Sketch
+// ctx := context.Background()
+// store, err := OpenOrCreate(ctx, "./ledger.db")
+// if err != nil {
+//     panic(err)
+// }
+// defer store.Close()
+
+// cash, err := store.GetAccount(ctx, "asset")
+// revenue, err := store.GetAccount(ctx, "income")
+// txID := uuid.New()
+// now := time.Now().UTC()
+
+// txs, err := store.AddTransactions(ctx, []TransactionLine{
+//     {ID: uuid.New(), TransactionID: txID, AccountID: cash.ID, Amount: decimal.RequireFromString("100.00"), Note: "debit", Transaction: Transaction{ID: txID, Ref: "INV-1", Time: now, Description: "Sale"}},
+//     {ID: uuid.New(), TransactionID: txID, AccountID: revenue.ID, Amount: decimal.RequireFromString("-100.00"), Note: "credit", Transaction: Transaction{ID: txID, Ref: "INV-1", Time: now, Description: "Sale"}},
+// })
+// rev, err := store.Reversal(ctx, txs[0].ID, "customer refund", now)
