@@ -1,0 +1,478 @@
+package savingstracker2
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	_ "github.com/mattn/go-sqlite3"
+)
+
+const schemaSQL = `
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS transaction (
+	id BLOB PRIMARY KEY,
+	ref TEXT NOT NULL,
+	description TEXT,
+	datetime_ms INTEGER NOT NULL,
+	year INTEGER NOT NULL,
+	month INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account (
+	id BLOB PRIMARY KEY,
+	name TEXT UNIQUE,
+	parent_id BLOB,
+	datetime_ms INTEGER NOT NULL,
+	FOREIGN KEY (parent_id) REFERENCES account(id)
+);
+
+CREATE TABLE IF NOT EXISTS transaction_line (
+	id BLOB PRIMARY KEY,
+	transaction_id BLOB NOT NULL,
+	account_id BLOB NOT NULL,
+	amount_cents INTEGER NOT NULL,
+	note TEXT,
+	FOREIGN KEY (transaction_id) REFERENCES transaction(id) ON DELETE CASCADE,
+	FOREIGN KEY (account_id) REFERENCES account(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_transaction_year_month ON transaction(year, month);
+CREATE INDEX IF NOT EXISTS idx_line_transaction_id ON transaction_line(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_line_account_id ON transaction_line(account_id);
+`
+
+type Transaction struct {
+	ID          uuid.UUID
+	Ref         string
+	Time        time.Time
+	Description string
+	Lines       []TransactionLine
+}
+
+type Account struct {
+	Parent *Account
+	ID     uuid.UUID
+	Name   string
+	Time   time.Time
+}
+
+type TransactionLine struct {
+	Transaction
+	Account
+	ID            uuid.UUID
+	TransactionID uuid.UUID
+	AccountID     uuid.UUID
+	AmountCents   int64
+	Note          string
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+var initialAccounts = []string{"asset", "equity", "liability", "income", "expense"}
+
+// OpenOrCreate opens (or creates) the SQLite database at dbPath, initializes
+// the schema, and seeds the default root accounts idempotently.
+func OpenOrCreate(ctx context.Context, dbPath string) (*Store, error) {
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite db: %w", err)
+	}
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite db: %w", err)
+	}
+
+	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+
+	s := &Store{db: db}
+	now := time.Now().UTC()
+	for _, name := range initialAccounts {
+		if _, err := s.ensureRootAccount(ctx, name, now); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("seed account %q: %w", name, err)
+		}
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) ensureRootAccount(ctx context.Context, name string, ts time.Time) (Account, error) {
+	existing, err := s.GetAccount(ctx, name)
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Account{}, err
+	}
+	return s.AddAccount(ctx, Account{
+		ID:   uuid.New(),
+		Name: name,
+		Time: ts,
+	})
+}
+
+// AddAccount inserts an account and returns the persisted record.
+func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
+	if acc.ID == uuid.Nil {
+		acc.ID = uuid.New()
+	}
+	if acc.Time.IsZero() {
+		acc.Time = time.Now().UTC()
+	}
+
+	var parentBlob any
+	if acc.Parent != nil {
+		if acc.Parent.ID == uuid.Nil {
+			return Account{}, errors.New("parent account ID is required")
+		}
+		parentBlob = acc.Parent.ID[:]
+	}
+
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO account (id, name, parent_id, datetime_ms) VALUES (?, ?, ?, ?)`,
+		acc.ID[:], acc.Name, parentBlob, acc.Time.UnixMilli(),
+	)
+	if err != nil {
+		return Account{}, fmt.Errorf("insert account: %w", err)
+	}
+	return acc, nil
+}
+
+// GetAccount fetches an account by name (or UUID string if needed) and resolves its parent chain.
+func (s *Store) GetAccount(ctx context.Context, name string) (Account, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, name, parent_id, datetime_ms FROM account WHERE name = ?`,
+		name,
+	)
+	return s.scanAccountWithParent(ctx, row)
+}
+
+func (s *Store) getAccountByID(ctx context.Context, id uuid.UUID) (Account, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, name, parent_id, datetime_ms FROM account WHERE id = ?`,
+		id[:],
+	)
+	return s.scanAccountWithParent(ctx, row)
+}
+
+func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Account, error) {
+	var idBytes []byte
+	var name sql.NullString
+	var parentBytes []byte
+	var ms int64
+
+	if err := row.Scan(&idBytes, &name, &parentBytes, &ms); err != nil {
+		return Account{}, err
+	}
+
+	id, err := uuid.FromBytes(idBytes)
+	if err != nil {
+		return Account{}, fmt.Errorf("parse account id: %w", err)
+	}
+
+	acc := Account{
+		ID:   id,
+		Name: name.String,
+		Time: time.UnixMilli(ms).UTC(),
+	}
+
+	if len(parentBytes) > 0 {
+		pid, err := uuid.FromBytes(parentBytes)
+		if err != nil {
+			return Account{}, fmt.Errorf("parse parent id: %w", err)
+		}
+		parent, err := s.getAccountByID(ctx, pid)
+		if err != nil {
+			return Account{}, fmt.Errorf("load parent account: %w", err)
+		}
+		acc.Parent = &parent
+	}
+	return acc, nil
+}
+
+// AddTransactions groups lines by TransactionID (creating a new UUID if missing),
+// verifies double-entry balance (sum of AmountCents == 0 per transaction), and
+// writes all transactions + lines atomically.
+func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([]Transaction, error) {
+	if len(lines) == 0 {
+		return nil, errors.New("transactionlines cannot be empty")
+	}
+
+	grouped := make(map[uuid.UUID][]TransactionLine)
+	order := make([]uuid.UUID, 0)
+
+	for _, l := range lines {
+		txID := l.TransactionID
+		if txID == uuid.Nil {
+			txID = l.Transaction.ID
+		}
+		if txID == uuid.Nil {
+			txID = uuid.New()
+		}
+		if _, exists := grouped[txID]; !exists {
+			order = append(order, txID)
+		}
+		l.TransactionID = txID
+		if l.AccountID == uuid.Nil && l.Account.ID != uuid.Nil {
+			l.AccountID = l.Account.ID
+		}
+		if l.ID == uuid.Nil {
+			l.ID = uuid.New()
+		}
+		grouped[txID] = append(grouped[txID], l)
+	}
+
+	txDB, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = txDB.Rollback() }()
+
+	result := make([]Transaction, 0, len(order))
+
+	for _, txID := range order {
+		txLines := grouped[txID]
+		var sum int64
+		for _, l := range txLines {
+			sum += l.AmountCents
+		}
+		if sum != 0 {
+			return nil, fmt.Errorf("transaction %s is unbalanced: sum=%d", txID, sum)
+		}
+
+		head := txLines[0].Transaction
+		ts := head.Time
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		} else {
+			ts = ts.UTC()
+		}
+
+		_, err := txDB.ExecContext(
+			ctx,
+			`INSERT INTO transaction (id, ref, description, datetime_ms, year, month)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			txID[:], head.Ref, head.Description, ts.UnixMilli(), ts.Year(), int(ts.Month()),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("insert transaction %s: %w", txID, err)
+		}
+
+		persistedLines := make([]TransactionLine, 0, len(txLines))
+		for _, l := range txLines {
+			_, err := txDB.ExecContext(
+				ctx,
+				`INSERT INTO transaction_line (id, transaction_id, account_id, amount_cents, note)
+				 VALUES (?, ?, ?, ?, ?)`,
+				l.ID[:], txID[:], l.AccountID[:], l.AmountCents, l.Note,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("insert line %s: %w", l.ID, err)
+			}
+			l.Transaction = Transaction{
+				ID:          txID,
+				Ref:         head.Ref,
+				Time:        ts,
+				Description: head.Description,
+			}
+			persistedLines = append(persistedLines, l)
+		}
+
+		result = append(result, Transaction{
+			ID:          txID,
+			Ref:         head.Ref,
+			Time:        ts,
+			Description: head.Description,
+			Lines:       persistedLines,
+		})
+	}
+
+	if err := txDB.Commit(); err != nil {
+		return nil, fmt.Errorf("commit tx: %w", err)
+	}
+	return result, nil
+}
+
+// GetTransactions returns transactions matching optional filters (year > 0, month > 0, accountID != Nil).
+func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID uuid.UUID) ([]Transaction, error) {
+	query := `
+		SELECT DISTINCT
+			t.id, t.ref, t.description, t.datetime_ms,
+			l.id, l.transaction_id, l.account_id, l.amount_cents, l.note,
+			a.id, a.name, a.parent_id, a.datetime_ms
+		FROM transaction t
+		JOIN transaction_line l ON l.transaction_id = t.id
+		JOIN account a ON a.id = l.account_id
+		WHERE 1=1
+	`
+	args := make([]any, 0, 3)
+
+	if year > 0 {
+		query += ` AND t.year = ?`
+		args = append(args, year)
+	}
+	if month > 0 {
+		query += ` AND t.month = ?`
+		args = append(args, month)
+	}
+	if accountID != uuid.Nil {
+		query += ` AND EXISTS (
+			SELECT 1 FROM transaction_line l2
+			WHERE l2.transaction_id = t.id AND l2.account_id = ?
+		)`
+		args = append(args, accountID[:])
+	}
+	query += ` ORDER BY t.datetime_ms ASC, t.id ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query transactions: %w", err)
+	}
+	defer rows.Close()
+
+	txMap := make(map[uuid.UUID]*Transaction)
+	txOrder := make([]uuid.UUID, 0)
+	parentIDs := make(map[uuid.UUID]uuid.UUID)
+
+	for rows.Next() {
+		var tIDBytes, lIDBytes, lTxIDBytes, lAccIDBytes, aIDBytes, aParentBytes []byte
+		var ref, desc, note sql.NullString
+		var tMS, amount, aMS int64
+		var accName sql.NullString
+
+		if err := rows.Scan(
+			&tIDBytes, &ref, &desc, &tMS,
+			&lIDBytes, &lTxIDBytes, &lAccIDBytes, &amount, &note,
+			&aIDBytes, &accName, &aParentBytes, &aMS,
+		); err != nil {
+			return nil, fmt.Errorf("scan transaction row: %w", err)
+		}
+
+		tID, _ := uuid.FromBytes(tIDBytes)
+		lID, _ := uuid.FromBytes(lIDBytes)
+		lTxID, _ := uuid.FromBytes(lTxIDBytes)
+		lAccID, _ := uuid.FromBytes(lAccIDBytes)
+		aID, _ := uuid.FromBytes(aIDBytes)
+
+		tx, ok := txMap[tID]
+		if !ok {
+			tx = &Transaction{
+				ID:          tID,
+				Ref:         ref.String,
+				Description: desc.String,
+				Time:        time.UnixMilli(tMS).UTC(),
+			}
+			txMap[tID] = tx
+			txOrder = append(txOrder, tID)
+		}
+
+		acc := Account{
+			ID:   aID,
+			Name: accName.String,
+			Time: time.UnixMilli(aMS).UTC(),
+		}
+		if len(aParentBytes) > 0 {
+			pid, _ := uuid.FromBytes(aParentBytes)
+			parentIDs[aID] = pid
+		}
+
+		line := TransactionLine{
+			ID:            lID,
+			TransactionID: lTxID,
+			AccountID:     lAccID,
+			AmountCents:   amount,
+			Note:          note.String,
+			Transaction:   *tx,
+			Account:       acc,
+		}
+		tx.Lines = append(tx.Lines, line)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate transaction rows: %w", err)
+	}
+
+	out := make([]Transaction, 0, len(txOrder))
+	for _, id := range txOrder {
+		out = append(out, *txMap[id])
+	}
+	return out, nil
+}
+
+// Reversal creates a compensating transaction that negates every line of txID.
+func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at time.Time) (Transaction, error) {
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+
+	txRows, err := s.db.QueryContext(
+		ctx,
+		`SELECT t.ref, t.description, l.account_id, l.amount_cents, l.note
+		 FROM transaction t
+		 JOIN transaction_line l ON l.transaction_id = t.id
+		 WHERE t.id = ?`,
+		txID[:],
+	)
+	if err != nil {
+		return Transaction{}, fmt.Errorf("load tx for reversal: %w", err)
+	}
+	defer txRows.Close()
+
+	var origRef string
+	var revLines []TransactionLine
+	revID := uuid.New()
+
+	for txRows.Next() {
+		var ref, desc, note sql.NullString
+		var accBytes []byte
+		var amount int64
+		if err := txRows.Scan(&ref, &desc, &accBytes, &amount, &note); err != nil {
+			return Transaction{}, fmt.Errorf("scan reversal line: %w", err)
+		}
+		origRef = ref.String
+		accID, err := uuid.FromBytes(accBytes)
+		if err != nil {
+			return Transaction{}, fmt.Errorf("parse account id: %w", err)
+		}
+		revLines = append(revLines, TransactionLine{
+			ID:            uuid.New(),
+			TransactionID: revID,
+			AccountID:     accID,
+			AmountCents:   -amount,
+			Note:          note.String,
+			Transaction: Transaction{
+				ID:          revID,
+				Ref:         "REV-" + origRef,
+				Time:        at.UTC(),
+				Description: fmt.Sprintf("Reversal of %s: %s", txID.String(), reason),
+			},
+		})
+	}
+	if err := txRows.Err(); err != nil {
+		return Transaction{}, err
+	}
+	if len(revLines) == 0 {
+		return Transaction{}, fmt.Errorf("transaction %s not found: %w", txID, sql.ErrNoRows)
+	}
+
+	created, err := s.AddTransactions(ctx, revLines)
+	if err != nil {
+		return Transaction{}, err
+	}
+	return created[0], nil
+}
