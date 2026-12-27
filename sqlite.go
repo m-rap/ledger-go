@@ -24,12 +24,37 @@ CREATE TABLE IF NOT EXISTS transaction (
 	month INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS account (
+CREATE TABLE IF NOT EXISTS account_history (
 	id BLOB PRIMARY KEY,
-	name TEXT UNIQUE,
+	account_id BLOB NOT NULL,
+	prev_hist_id BLOB UNIQUE,
+	action TEXT NOT NULL, -- 'CREATE' or 'UPDATE'
+	name TEXT NOT NULL,
 	parent_id BLOB,
+	changed_by TEXT,
+	reason TEXT,
 	datetime_ms INTEGER NOT NULL,
-	FOREIGN KEY (parent_id) REFERENCES account(id)
+	FOREIGN KEY (prev_hist_id) REFERENCES account_history(id)
+);
+
+CREATE VIEW IF NOT EXISTS current_account AS
+SELECT
+	h.account_id AS id,
+	h.id AS hist_id,
+	h.prev_hist_id,
+	h.name,
+	h.parent_id,
+	(
+		SELECT MIN(c.datetime_ms)
+		FROM account_history c
+		WHERE c.account_id = h.account_id
+	) AS datetime_ms,
+	h.datetime_ms AS updated_ms
+FROM account_history h
+WHERE NOT EXISTS (
+	SELECT 1
+	FROM account_history next_h
+	WHERE next_h.prev_hist_id = h.id
 );
 
 CREATE TABLE IF NOT EXISTS transaction_line (
@@ -38,13 +63,14 @@ CREATE TABLE IF NOT EXISTS transaction_line (
 	account_id BLOB NOT NULL,
 	amount TEXT NOT NULL,
 	note TEXT,
-	FOREIGN KEY (transaction_id) REFERENCES transaction(id) ON DELETE CASCADE,
-	FOREIGN KEY (account_id) REFERENCES account(id)
+	FOREIGN KEY (transaction_id) REFERENCES transaction(id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_transaction_year_month ON transaction(year, month);
 CREATE INDEX IF NOT EXISTS idx_line_transaction_id ON transaction_line(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_line_account_id ON transaction_line(account_id);
+CREATE INDEX IF NOT EXISTS idx_account_history_account_id ON account_history(account_id, datetime_ms);
+CREATE INDEX IF NOT EXISTS idx_account_history_prev_hist_id ON account_history(prev_hist_id);
 `
 
 type Transaction struct {
@@ -56,10 +82,24 @@ type Transaction struct {
 }
 
 type Account struct {
-	Parent *Account
-	ID     uuid.UUID
-	Name   string
-	Time   time.Time
+	Parent    *Account
+	ID        uuid.UUID
+	HistID    uuid.UUID
+	Name      string
+	Time      time.Time
+	UpdatedAt time.Time
+}
+
+type AccountHistory struct {
+	ID         uuid.UUID
+	AccountID  uuid.UUID
+	PrevHistID *uuid.UUID
+	Action     string // "CREATE" or "UPDATE"
+	Name       string
+	ParentID   *uuid.UUID
+	ChangedBy  string
+	Reason     string
+	Time       time.Time
 }
 
 type TransactionLine struct {
@@ -125,14 +165,21 @@ func (s *Store) ensureRootAccount(ctx context.Context, name string, ts time.Time
 	})
 }
 
-// AddAccount inserts an account and returns the persisted record.
+// AddAccount appends a CREATE entry to account_history with prev_hist_id = NULL.
 func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
+	if acc.Name == "" {
+		return Account{}, errors.New("account name is required")
+	}
 	if acc.ID == uuid.Nil {
 		acc.ID = uuid.New()
 	}
 	if acc.Time.IsZero() {
 		acc.Time = time.Now().UTC()
+	} else {
+		acc.Time = acc.Time.UTC()
 	}
+	acc.UpdatedAt = acc.Time
+	acc.HistID = uuid.New()
 
 	var parentBlob any
 	if acc.Parent != nil {
@@ -142,22 +189,170 @@ func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 		parentBlob = acc.Parent.ID[:]
 	}
 
-	_, err := s.db.ExecContext(
+	txDB, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Account{}, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = txDB.Rollback() }()
+
+	// Ensure no active account already uses this name.
+	var existingID []byte
+	err = txDB.QueryRowContext(
 		ctx,
-		`INSERT INTO account (id, name, parent_id, datetime_ms) VALUES (?, ?, ?, ?)`,
-		acc.ID[:], acc.Name, parentBlob, acc.Time.UnixMilli(),
+		`SELECT id FROM current_account WHERE name = ? LIMIT 1`,
+		acc.Name,
+	).Scan(&existingID)
+	if err == nil {
+		return Account{}, fmt.Errorf("account name %q already exists", acc.Name)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Account{}, fmt.Errorf("check existing account name: %w", err)
+	}
+
+	_, err = txDB.ExecContext(
+		ctx,
+		`INSERT INTO account_history
+			(id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
+		 VALUES (?, ?, NULL, 'CREATE', ?, ?, 'system', 'initial creation', ?)`,
+		acc.HistID[:], acc.ID[:], acc.Name, parentBlob, acc.Time.UnixMilli(),
 	)
 	if err != nil {
-		return Account{}, fmt.Errorf("insert account: %w", err)
+		return Account{}, fmt.Errorf("insert account history: %w", err)
+	}
+
+	if err := txDB.Commit(); err != nil {
+		return Account{}, fmt.Errorf("commit tx: %w", err)
 	}
 	return acc, nil
 }
 
-// GetAccount fetches an account by name (or UUID string if needed) and resolves its parent chain.
+// UpdateAccount appends an UPDATE entry linked to the current head via prev_hist_id.
+func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string, newParentID *uuid.UUID, changedBy, reason string) (Account, error) {
+	if id == uuid.Nil {
+		return Account{}, errors.New("account ID is required")
+	}
+	if newName == "" {
+		return Account{}, errors.New("new account name is required")
+	}
+	now := time.Now().UTC()
+
+	txDB, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Account{}, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = txDB.Rollback() }()
+
+	var prevHistBytes []byte
+	err = txDB.QueryRowContext(
+		ctx,
+		`SELECT hist_id FROM current_account WHERE id = ?`,
+		id[:],
+	).Scan(&prevHistBytes)
+	if err != nil {
+		return Account{}, fmt.Errorf("load current account for update: %w", err)
+	}
+
+	// Ensure newName is not taken by another active account.
+	var conflictID []byte
+	err = txDB.QueryRowContext(
+		ctx,
+		`SELECT id FROM current_account WHERE name = ? AND id != ? LIMIT 1`,
+		newName, id[:],
+	).Scan(&conflictID)
+	if err == nil {
+		return Account{}, fmt.Errorf("account name %q already exists", newName)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Account{}, fmt.Errorf("check account name conflict: %w", err)
+	}
+
+	var newParentBlob any
+	if newParentID != nil && *newParentID != uuid.Nil {
+		newParentBlob = (*newParentID)[:]
+	}
+
+	histID := uuid.New()
+	_, err = txDB.ExecContext(
+		ctx,
+		`INSERT INTO account_history
+			(id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
+		 VALUES (?, ?, ?, 'UPDATE', ?, ?, ?, ?, ?)`,
+		histID[:], id[:], prevHistBytes, newName, newParentBlob, changedBy, reason, now.UnixMilli(),
+	)
+	if err != nil {
+		return Account{}, fmt.Errorf("insert account history update: %w", err)
+	}
+
+	if err := txDB.Commit(); err != nil {
+		return Account{}, fmt.Errorf("commit tx: %w", err)
+	}
+
+	return s.getAccountByID(ctx, id)
+}
+
+// GetAccountHistory returns the chronological audit trail for an account.
+func (s *Store) GetAccountHistory(ctx context.Context, accountID uuid.UUID) ([]AccountHistory, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms
+		 FROM account_history
+		 WHERE account_id = ?
+		 ORDER BY datetime_ms ASC, id ASC`,
+		accountID[:],
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query account history: %w", err)
+	}
+	defer rows.Close()
+
+	var history []AccountHistory
+	for rows.Next() {
+		var idBytes, accBytes, prevBytes, parentBytes []byte
+		var action, name string
+		var changedBy, reason sql.NullString
+		var ms int64
+
+		if err := rows.Scan(
+			&idBytes, &accBytes, &prevBytes, &action,
+			&name, &parentBytes, &changedBy, &reason, &ms,
+		); err != nil {
+			return nil, fmt.Errorf("scan account history row: %w", err)
+		}
+
+		hID, _ := uuid.FromBytes(idBytes)
+		aID, _ := uuid.FromBytes(accBytes)
+		entry := AccountHistory{
+			ID:        hID,
+			AccountID: aID,
+			Action:    action,
+			Name:      name,
+			ChangedBy: changedBy.String,
+			Reason:    reason.String,
+			Time:      time.UnixMilli(ms).UTC(),
+		}
+		if len(prevBytes) > 0 {
+			pid, _ := uuid.FromBytes(prevBytes)
+			entry.PrevHistID = &pid
+		}
+		if len(parentBytes) > 0 {
+			pid, _ := uuid.FromBytes(parentBytes)
+			entry.ParentID = &pid
+		}
+		history = append(history, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate account history: %w", err)
+	}
+	return history, nil
+}
+
+// GetAccount fetches the current version of an account by name and resolves its parent chain.
 func (s *Store) GetAccount(ctx context.Context, name string) (Account, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		`SELECT id, name, parent_id, datetime_ms FROM account WHERE name = ?`,
+		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
+		 FROM current_account
+		 WHERE name = ?`,
 		name,
 	)
 	return s.scanAccountWithParent(ctx, row)
@@ -166,19 +361,20 @@ func (s *Store) GetAccount(ctx context.Context, name string) (Account, error) {
 func (s *Store) getAccountByID(ctx context.Context, id uuid.UUID) (Account, error) {
 	row := s.db.QueryRowContext(
 		ctx,
-		`SELECT id, name, parent_id, datetime_ms FROM account WHERE id = ?`,
+		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
+		 FROM current_account
+		 WHERE id = ?`,
 		id[:],
 	)
 	return s.scanAccountWithParent(ctx, row)
 }
 
 func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Account, error) {
-	var idBytes []byte
-	var name sql.NullString
-	var parentBytes []byte
-	var ms int64
+	var idBytes, histIDBytes, parentBytes []byte
+	var name string
+	var createdMS, updatedMS int64
 
-	if err := row.Scan(&idBytes, &name, &parentBytes, &ms); err != nil {
+	if err := row.Scan(&idBytes, &histIDBytes, &name, &parentBytes, &createdMS, &updatedMS); err != nil {
 		return Account{}, err
 	}
 
@@ -186,11 +382,17 @@ func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Accoun
 	if err != nil {
 		return Account{}, fmt.Errorf("parse account id: %w", err)
 	}
+	histID, err := uuid.FromBytes(histIDBytes)
+	if err != nil {
+		return Account{}, fmt.Errorf("parse hist id: %w", err)
+	}
 
 	acc := Account{
-		ID:   id,
-		Name: name.String,
-		Time: time.UnixMilli(ms).UTC(),
+		ID:        id,
+		HistID:    histID,
+		Name:      name,
+		Time:      time.UnixMilli(createdMS).UTC(),
+		UpdatedAt: time.UnixMilli(updatedMS).UTC(),
 	}
 
 	if len(parentBytes) > 0 {
@@ -208,8 +410,8 @@ func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Accoun
 }
 
 // AddTransactions groups lines by TransactionID (creating a new UUID if missing),
-// verifies double-entry balance (sum of Amount == 0 per transaction), and
-// writes all transactions + lines atomically.
+// verifies double-entry balance (sum of Amount == 0 per transaction), checks that
+// referenced accounts exist in current_account, and writes everything atomically.
 func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([]Transaction, error) {
 	if len(lines) == 0 {
 		return nil, errors.New("transactionlines cannot be empty")
@@ -277,7 +479,17 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 
 		persistedLines := make([]TransactionLine, 0, len(txLines))
 		for _, l := range txLines {
-			_, err := txDB.ExecContext(
+			var exists int
+			err := txDB.QueryRowContext(
+				ctx,
+				`SELECT 1 FROM current_account WHERE id = ?`,
+				l.AccountID[:],
+			).Scan(&exists)
+			if err != nil {
+				return nil, fmt.Errorf("account %s not found: %w", l.AccountID, err)
+			}
+
+			_, err = txDB.ExecContext(
 				ctx,
 				`INSERT INTO transaction_line (id, transaction_id, account_id, amount, note)
 				 VALUES (?, ?, ?, ?, ?)`,
@@ -316,10 +528,10 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 		SELECT DISTINCT
 			t.id, t.ref, t.description, t.datetime_ms,
 			l.id, l.transaction_id, l.account_id, l.amount, l.note,
-			a.id, a.name, a.parent_id, a.datetime_ms
+			a.id, a.hist_id, a.name, a.parent_id, a.datetime_ms, a.updated_ms
 		FROM transaction t
 		JOIN transaction_line l ON l.transaction_id = t.id
-		JOIN account a ON a.id = l.account_id
+		JOIN current_account a ON a.id = l.account_id
 		WHERE 1=1
 	`
 	args := make([]any, 0, 3)
@@ -349,18 +561,17 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 
 	txMap := make(map[uuid.UUID]*Transaction)
 	txOrder := make([]uuid.UUID, 0)
-	parentIDs := make(map[uuid.UUID]uuid.UUID)
 
 	for rows.Next() {
-		var tIDBytes, lIDBytes, lTxIDBytes, lAccIDBytes, aIDBytes, aParentBytes []byte
+		var tIDBytes, lIDBytes, lTxIDBytes, lAccIDBytes, aIDBytes, aHistIDBytes, aParentBytes []byte
 		var ref, desc, note, amountStr sql.NullString
-		var tMS, aMS int64
-		var accName sql.NullString
+		var tMS, aMS, aUpdatedMS int64
+		var accName string
 
 		if err := rows.Scan(
 			&tIDBytes, &ref, &desc, &tMS,
 			&lIDBytes, &lTxIDBytes, &lAccIDBytes, &amountStr, &note,
-			&aIDBytes, &accName, &aParentBytes, &aMS,
+			&aIDBytes, &aHistIDBytes, &accName, &aParentBytes, &aMS, &aUpdatedMS,
 		); err != nil {
 			return nil, fmt.Errorf("scan transaction row: %w", err)
 		}
@@ -375,6 +586,7 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 		lTxID, _ := uuid.FromBytes(lTxIDBytes)
 		lAccID, _ := uuid.FromBytes(lAccIDBytes)
 		aID, _ := uuid.FromBytes(aIDBytes)
+		aHistID, _ := uuid.FromBytes(aHistIDBytes)
 
 		tx, ok := txMap[tID]
 		if !ok {
@@ -389,13 +601,11 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 		}
 
 		acc := Account{
-			ID:   aID,
-			Name: accName.String,
-			Time: time.UnixMilli(aMS).UTC(),
-		}
-		if len(aParentBytes) > 0 {
-			pid, _ := uuid.FromBytes(aParentBytes)
-			parentIDs[aID] = pid
+			ID:        aID,
+			HistID:    aHistID,
+			Name:      accName,
+			Time:      time.UnixMilli(aMS).UTC(),
+			UpdatedAt: time.UnixMilli(aUpdatedMS).UTC(),
 		}
 
 		line := TransactionLine{
@@ -486,7 +696,9 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 	return created[0], nil
 }
 
-// Usage Sketch
+// ## Usage Sketch
+
+// ```go
 // ctx := context.Background()
 // store, err := OpenOrCreate(ctx, "./ledger.db")
 // if err != nil {
@@ -496,11 +708,17 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 
 // cash, err := store.GetAccount(ctx, "asset")
 // revenue, err := store.GetAccount(ctx, "income")
+
+// // Rename an account by appending a new history row linked via prev_hist_id
+// updatedCash, err := store.UpdateAccount(ctx, cash.ID, "cash_on_hand", nil, "alice", "clarify account name")
+// history, err := store.GetAccountHistory(ctx, updatedCash.ID)
+
 // txID := uuid.New()
 // now := time.Now().UTC()
 
 // txs, err := store.AddTransactions(ctx, []TransactionLine{
-//     {ID: uuid.New(), TransactionID: txID, AccountID: cash.ID, Amount: decimal.RequireFromString("100.00"), Note: "debit", Transaction: Transaction{ID: txID, Ref: "INV-1", Time: now, Description: "Sale"}},
+//     {ID: uuid.New(), TransactionID: txID, AccountID: updatedCash.ID, Amount: decimal.RequireFromString("100.00"), Note: "debit", Transaction: Transaction{ID: txID, Ref: "INV-1", Time: now, Description: "Sale"}},
 //     {ID: uuid.New(), TransactionID: txID, AccountID: revenue.ID, Amount: decimal.RequireFromString("-100.00"), Note: "credit", Transaction: Transaction{ID: txID, Ref: "INV-1", Time: now, Description: "Sale"}},
 // })
 // rev, err := store.Reversal(ctx, txs[0].ID, "customer refund", now)
+// ```
