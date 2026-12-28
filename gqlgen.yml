@@ -1,0 +1,39 @@
+schema:
+  - graph/schema.graphqls
+
+exec:
+  filename: graph/generated.go
+  package: graph
+
+model:
+  filename: graph/model/models_gen.go
+  package: model
+
+resolver:
+  layout: follow-schema
+  dir: graph
+  package: graph
+  filename_template: "{name}.resolvers.go"
+
+models:
+  UUID:
+    model:
+      - github.com/google/uuid.UUID
+  Decimal:
+    model:
+      - github.com/shopspring/decimal.Decimal
+  Time:
+    model:
+      - time.Time
+  Account:
+    model:
+      - github.com/m-rap/savingstracker2-go.Account
+  AccountHistory:
+    model:
+      - github.com/m-rap/savingstracker2-go.AccountHistory
+  Transaction:
+    model:
+      - github.com/m-rap/savingstracker2-go.Transaction
+  TransactionLine:
+    model:
+      - github.com/m-rap/savingstracker2-go.TransactionLine

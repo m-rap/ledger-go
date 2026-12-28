@@ -5,12 +5,12 @@ Here is a Go implementation using SQLite (`database/sql` + `github.com/mattn/go-
 ## Schema & Model Notes
 
 * **Append-only `account_history` as source of truth:** Replaces the separate mutable `account` table. Each row stores `prev_hist_id` (forming a linked list of revisions per `account_id`) along with `name` and `parent_id`—no duplicated `old_name` or `old_parent_id` columns.
-* **`current_account` view:** Exposes the latest row per `account_id` (the row whose `id` is not referenced as any other row's `prev_hist_id`, or simply the latest revision chain head) so `GetAccount` and `GetTransactions` can query current state cleanly.
+* **`current_account` view:** Exposes the latest row per `account_id` (the row whose `id` is not referenced as any other row's `prev_hist_id`) so `GetAccount` and `GetTransactions` can query current state cleanly.
 * **Exact decimal amounts:** `transaction_line.amount` is stored as `TEXT NOT NULL` and mapped to `decimal.Decimal` from `github.com/shopspring/decimal` to avoid floating-point rounding.
 * **Foreign keys & UUIDs:** Enables `PRAGMA foreign_keys = ON;` on open and stores UUIDs as 16-byte `BLOB`s (`uuid.UUID[:]`). Because SQLite foreign keys cannot reference a `VIEW` directly, `AddTransactions` validates that each `account_id` exists in `current_account` inside the write transaction.
 * **`TransactionLine` embedding:** Keeps your struct names while populating `TransactionID` / `AccountID` explicitly.
 
-## Implementation
+## Ledger Implementation (`ledger/store.go`)
 
 ```go
 package ledger
@@ -737,4 +737,342 @@ txs, err := store.AddTransactions(ctx, []TransactionLine{
     {ID: uuid.New(), TransactionID: txID, AccountID: revenue.ID, Amount: decimal.RequireFromString("-100.00"), Note: "credit", Transaction: Transaction{ID: txID, Ref: "INV-1", Time: now, Description: "Sale"}},
 })
 rev, err := store.Reversal(ctx, txs[0].ID, "customer refund", now)
+```
+
+---
+
+## GraphQL API (`gqlgen`)
+
+A GraphQL layer built with **`gqlgen`** (`github.com/99designs/gqlgen`), using custom scalars for `UUID`, `Decimal` (`shopspring/decimal`), and `Time` so money and IDs never lose precision in JSON.
+
+### 1. GraphQL Schema (`graph/schema.graphqls`)
+
+```graphql
+scalar UUID
+scalar Decimal
+scalar Time
+
+type Account {
+  id: UUID!
+  name: String!
+  parent: Account
+  time: Time!
+  latestHistID: UUID!
+  history: [AccountHistory!]!
+}
+
+type AccountHistory {
+  id: UUID!
+  accountID: UUID!
+  prevHistID: UUID
+  op: String!
+  name: String!
+  parentID: UUID
+  changedAt: Time!
+}
+
+type Transaction {
+  id: UUID!
+  ref: String!
+  description: String
+  time: Time!
+  lines: [TransactionLine!]!
+}
+
+type TransactionLine {
+  id: UUID!
+  transactionID: UUID!
+  accountID: UUID!
+  account: Account!
+  amount: Decimal!
+  note: String
+}
+
+input CreateAccountInput {
+  name: String!
+  parentID: UUID
+}
+
+input UpdateAccountInput {
+  accountID: UUID!
+  prevHistID: UUID!
+  name: String!
+  parentID: UUID
+}
+
+input TransactionLineInput {
+  transactionID: UUID
+  ref: String!
+  description: String
+  time: Time
+  accountID: UUID!
+  amount: Decimal!
+  note: String
+}
+
+input ReversalInput {
+  transactionID: UUID!
+  reason: String!
+  at: Time
+}
+
+type Query {
+  account(name: String!): Account
+  accountHistory(accountID: UUID!): [AccountHistory!]!
+  transactions(year: Int, month: Int, accountID: UUID): [Transaction!]!
+}
+
+type Mutation {
+  addAccount(input: CreateAccountInput!): Account!
+  updateAccount(input: UpdateAccountInput!): Account!
+  addTransactions(lines: [TransactionLineInput!]!): [Transaction!]!
+  reverseTransaction(input: ReversalInput!): Transaction!
+}
+```
+
+### 2. Custom Scalars (`graph/scalars.go`)
+
+```go
+package graph
+
+import (
+	"fmt"
+	"io"
+	"strconv"
+	"time"
+
+	"github.com/99designs/gqlgen/graphql"
+	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
+)
+
+func MarshalUUID(id uuid.UUID) graphql.Marshaler {
+	return graphql.WriterFunc(func(w io.Writer) {
+		_, _ = io.WriteString(w, strconv.Quote(id.String()))
+	})
+}
+
+func UnmarshalUUID(v any) (uuid.UUID, error) {
+	s, ok := v.(string)
+	if !ok {
+		return uuid.Nil, fmt.Errorf("UUID must be a string, got %T", v)
+	}
+	return uuid.Parse(s)
+}
+
+func MarshalDecimal(d decimal.Decimal) graphql.Marshaler {
+	return graphql.WriterFunc(func(w io.Writer) {
+		_, _ = io.WriteString(w, strconv.Quote(d.String()))
+	})
+}
+
+func UnmarshalDecimal(v any) (decimal.Decimal, error) {
+	switch val := v.(type) {
+	case string:
+		return decimal.NewFromString(val)
+	default:
+		return decimal.Zero, fmt.Errorf("Decimal must be a string, got %T", v)
+	}
+}
+
+func MarshalTime(t time.Time) graphql.Marshaler {
+	return graphql.WriterFunc(func(w io.Writer) {
+		_, _ = io.WriteString(w, strconv.Quote(t.UTC().Format(time.RFC3339Nano)))
+	})
+}
+
+func UnmarshalTime(v any) (time.Time, error) {
+	s, ok := v.(string)
+	if !ok {
+		return time.Time{}, fmt.Errorf("Time must be an RFC3339 string, got %T", v)
+	}
+	return time.Parse(time.RFC3339Nano, s)
+}
+```
+
+Bind those scalars in `gqlgen.yml`:
+
+```yaml
+models:
+  UUID:
+    model: yourmodule/graph.UUID
+  Decimal:
+    model: yourmodule/graph.Decimal
+  Time:
+    model: yourmodule/graph.Time
+```
+
+*(Alternatively, point them directly to `github.com/google/uuid.UUID`, `github.com/shopspring/decimal.Decimal`, and `time.Time` if you register the marshal functions or alias them via `gqlgen`'s `Marshal*`/`Unmarshal*` naming convention.)*
+
+### 3. Resolver (`graph/resolver.go`)
+
+```go
+package graph
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"yourmodule/ledger"
+)
+
+type Resolver struct {
+	Store *ledger.Store
+}
+
+// Queries
+
+func (r *queryResolver) Account(ctx context.Context, name string) (*ledger.Account, error) {
+	acc, err := r.Store.GetAccount(ctx, name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &acc, nil
+}
+
+func (r *queryResolver) AccountHistory(ctx context.Context, accountID uuid.UUID) ([]ledger.AccountHistory, error) {
+	return r.Store.GetAccountHistory(ctx, accountID)
+}
+
+func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int, accountID *uuid.UUID) ([]ledger.Transaction, error) {
+	var y, m int
+	var accID uuid.UUID
+	if year != nil {
+		y = *year
+	}
+	if month != nil {
+		m = *month
+	}
+	if accountID != nil {
+		accID = *accountID
+	}
+	return r.Store.GetTransactions(ctx, y, m, accID)
+}
+
+// Mutations
+
+func (r *mutationResolver) AddAccount(ctx context.Context, input CreateAccountInput) (*ledger.Account, error) {
+	acc := ledger.Account{
+		ID:   uuid.New(),
+		Name: input.Name,
+		Time: time.Now().UTC(),
+	}
+	if input.ParentID != nil {
+		acc.Parent = &ledger.Account{ID: *input.ParentID}
+	}
+	created, err := r.Store.AddAccount(ctx, acc)
+	if err != nil {
+		return nil, err
+	}
+	return &created, nil
+}
+
+func (r *mutationResolver) UpdateAccount(ctx context.Context, input UpdateAccountInput) (*ledger.Account, error) {
+	updated, err := r.Store.UpdateAccount(ctx, input.AccountID, input.Name, input.ParentID, "graphql", "update via api")
+	if err != nil {
+		return nil, err
+	}
+	return &updated, nil
+}
+
+func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*TransactionLineInput) ([]ledger.Transaction, error) {
+	in := make([]ledger.TransactionLine, 0, len(lines))
+	for _, l := range lines {
+		var txID uuid.UUID
+		if l.TransactionID != nil {
+			txID = *l.TransactionID
+		}
+		ts := time.Now().UTC()
+		if l.Time != nil {
+			ts = l.Time.UTC()
+		}
+		var desc, note string
+		if l.Description != nil {
+			desc = *l.Description
+		}
+		if l.Note != nil {
+			note = *l.Note
+		}
+		in = append(in, ledger.TransactionLine{
+			ID:            uuid.New(),
+			TransactionID: txID,
+			AccountID:     l.AccountID,
+			Amount:        l.Amount,
+			Note:          note,
+			Transaction: ledger.Transaction{
+				ID:          txID,
+				Ref:         l.Ref,
+				Description: desc,
+				Time:        ts,
+			},
+		})
+	}
+	return r.Store.AddTransactions(ctx, in)
+}
+
+func (r *mutationResolver) ReverseTransaction(ctx context.Context, input ReversalInput) (*ledger.Transaction, error) {
+	at := time.Now().UTC()
+	if input.At != nil {
+		at = input.At.UTC()
+	}
+	rev, err := r.Store.Reversal(ctx, input.TransactionID, input.Reason, at)
+	if err != nil {
+		return nil, err
+	}
+	return &rev, nil
+}
+
+// Field resolver for Account.history
+func (r *accountResolver) History(ctx context.Context, obj *ledger.Account) ([]ledger.AccountHistory, error) {
+	return r.Store.GetAccountHistory(ctx, obj.ID)
+}
+```
+
+### 4. HTTP Server (`cmd/server/main.go`)
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+
+	"github.com/99designs/gqlgen/graphql/handler"
+	"github.com/99designs/gqlgen/graphql/playground"
+	"yourmodule/graph"
+	"yourmodule/ledger"
+)
+
+func main() {
+	store, err := ledger.OpenOrCreate(context.Background(), "./ledger.db")
+	if err != nil {
+		log.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	srv := handler.NewDefaultServer(graph.NewExecutableSchema(graph.Config{
+		Resolvers: &graph.Resolver{Store: store},
+	}))
+
+	http.Handle("/", playground.Handler("Ledger GraphQL", "/query"))
+	http.Handle("/query", srv)
+
+	log.Println("GraphQL server listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+```
+
+### Setup Commands
+
+```bash
+go get github.com/99designs/gqlgen
+go run github.com/99designs/gqlgen generate
+go run ./cmd/server
 ```

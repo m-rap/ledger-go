@@ -1,0 +1,80 @@
+scalar UUID
+scalar Decimal
+scalar Time
+
+type Account {
+  id: UUID!
+  name: String!
+  parent: Account
+  time: Time!
+  latestHistID: UUID!
+  history: [AccountHistory!]!
+}
+
+type AccountHistory {
+  id: UUID!
+  accountID: UUID!
+  prevHistID: UUID
+  op: String!
+  name: String!
+  parentID: UUID
+  changedAt: Time!
+}
+
+type Transaction {
+  id: UUID!
+  ref: String!
+  description: String
+  time: Time!
+  lines: [TransactionLine!]!
+}
+
+type TransactionLine {
+  id: UUID!
+  transactionID: UUID!
+  accountID: UUID!
+  account: Account!
+  amount: Decimal!
+  note: String
+}
+
+input CreateAccountInput {
+  name: String!
+  parentID: UUID
+}
+
+input UpdateAccountInput {
+  accountID: UUID!
+  prevHistID: UUID!
+  name: String!
+  parentID: UUID
+}
+
+input TransactionLineInput {
+  transactionID: UUID
+  ref: String!
+  description: String
+  time: Time
+  accountID: UUID!
+  amount: Decimal!
+  note: String
+}
+
+input ReversalInput {
+  transactionID: UUID!
+  reason: String!
+  at: Time
+}
+
+type Query {
+  account(name: String!): Account
+  accountHistory(accountID: UUID!): [AccountHistory!]!
+  transactions(year: Int, month: Int, accountID: UUID): [Transaction!]!
+}
+
+type Mutation {
+  addAccount(input: CreateAccountInput!): Account!
+  updateAccount(input: UpdateAccountInput!): Account!
+  addTransactions(lines: [TransactionLineInput!]!): [Transaction!]!
+  reverseTransaction(input: ReversalInput!): Transaction!
+}
