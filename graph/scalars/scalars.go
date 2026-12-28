@@ -1,4 +1,4 @@
-package graph
+package scalars
 
 import (
 	"fmt"

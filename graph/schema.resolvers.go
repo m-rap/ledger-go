@@ -11,21 +11,21 @@ import (
 
 	ledger "github.com/m-rap/ledger-go"
 	"github.com/m-rap/ledger-go/graph/model"
-	graph "github.com/m-rap/ledger-go/graph/scalars"
+	"github.com/m-rap/ledger-go/graph/scalars"
 )
 
 // ID is the resolver for the id field.
-func (r *accountResolver) ID(ctx context.Context, obj *ledger.Account) (*graph.UUID, error) {
+func (r *accountResolver) ID(ctx context.Context, obj *ledger.Account) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: ID - id"))
 }
 
 // Time is the resolver for the time field.
-func (r *accountResolver) Time(ctx context.Context, obj *ledger.Account) (*graph.Time, error) {
+func (r *accountResolver) Time(ctx context.Context, obj *ledger.Account) (*scalars.Time, error) {
 	panic(fmt.Errorf("not implemented: Time - time"))
 }
 
 // LatestHistID is the resolver for the latestHistID field.
-func (r *accountResolver) LatestHistID(ctx context.Context, obj *ledger.Account) (*graph.UUID, error) {
+func (r *accountResolver) LatestHistID(ctx context.Context, obj *ledger.Account) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: LatestHistID - latestHistID"))
 }
 
@@ -35,17 +35,17 @@ func (r *accountResolver) History(ctx context.Context, obj *ledger.Account) ([]*
 }
 
 // ID is the resolver for the id field.
-func (r *accountHistoryResolver) ID(ctx context.Context, obj *ledger.AccountHistory) (*graph.UUID, error) {
+func (r *accountHistoryResolver) ID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: ID - id"))
 }
 
 // AccountID is the resolver for the accountID field.
-func (r *accountHistoryResolver) AccountID(ctx context.Context, obj *ledger.AccountHistory) (*graph.UUID, error) {
+func (r *accountHistoryResolver) AccountID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: AccountID - accountID"))
 }
 
 // PrevHistID is the resolver for the prevHistID field.
-func (r *accountHistoryResolver) PrevHistID(ctx context.Context, obj *ledger.AccountHistory) (*graph.UUID, error) {
+func (r *accountHistoryResolver) PrevHistID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: PrevHistID - prevHistID"))
 }
 
@@ -55,12 +55,12 @@ func (r *accountHistoryResolver) Op(ctx context.Context, obj *ledger.AccountHist
 }
 
 // ParentID is the resolver for the parentID field.
-func (r *accountHistoryResolver) ParentID(ctx context.Context, obj *ledger.AccountHistory) (*graph.UUID, error) {
+func (r *accountHistoryResolver) ParentID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: ParentID - parentID"))
 }
 
 // ChangedAt is the resolver for the changedAt field.
-func (r *accountHistoryResolver) ChangedAt(ctx context.Context, obj *ledger.AccountHistory) (*graph.Time, error) {
+func (r *accountHistoryResolver) ChangedAt(ctx context.Context, obj *ledger.AccountHistory) (*scalars.Time, error) {
 	panic(fmt.Errorf("not implemented: ChangedAt - changedAt"))
 }
 
@@ -90,42 +90,42 @@ func (r *queryResolver) Account(ctx context.Context, name string) (*ledger.Accou
 }
 
 // AccountHistory is the resolver for the accountHistory field.
-func (r *queryResolver) AccountHistory(ctx context.Context, accountID graph.UUID) ([]*ledger.AccountHistory, error) {
+func (r *queryResolver) AccountHistory(ctx context.Context, accountID scalars.UUID) ([]*ledger.AccountHistory, error) {
 	panic(fmt.Errorf("not implemented: AccountHistory - accountHistory"))
 }
 
 // Transactions is the resolver for the transactions field.
-func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int, accountID *graph.UUID) ([]*ledger.Transaction, error) {
+func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int, accountID *scalars.UUID) ([]*ledger.Transaction, error) {
 	panic(fmt.Errorf("not implemented: Transactions - transactions"))
 }
 
 // ID is the resolver for the id field.
-func (r *transactionResolver) ID(ctx context.Context, obj *ledger.Transaction) (*graph.UUID, error) {
+func (r *transactionResolver) ID(ctx context.Context, obj *ledger.Transaction) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: ID - id"))
 }
 
 // Time is the resolver for the time field.
-func (r *transactionResolver) Time(ctx context.Context, obj *ledger.Transaction) (*graph.Time, error) {
+func (r *transactionResolver) Time(ctx context.Context, obj *ledger.Transaction) (*scalars.Time, error) {
 	panic(fmt.Errorf("not implemented: Time - time"))
 }
 
 // ID is the resolver for the id field.
-func (r *transactionLineResolver) ID(ctx context.Context, obj *ledger.TransactionLine) (*graph.UUID, error) {
+func (r *transactionLineResolver) ID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: ID - id"))
 }
 
 // TransactionID is the resolver for the transactionID field.
-func (r *transactionLineResolver) TransactionID(ctx context.Context, obj *ledger.TransactionLine) (*graph.UUID, error) {
+func (r *transactionLineResolver) TransactionID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: TransactionID - transactionID"))
 }
 
 // AccountID is the resolver for the accountID field.
-func (r *transactionLineResolver) AccountID(ctx context.Context, obj *ledger.TransactionLine) (*graph.UUID, error) {
+func (r *transactionLineResolver) AccountID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error) {
 	panic(fmt.Errorf("not implemented: AccountID - accountID"))
 }
 
 // Amount is the resolver for the amount field.
-func (r *transactionLineResolver) Amount(ctx context.Context, obj *ledger.TransactionLine) (*graph.Decimal, error) {
+func (r *transactionLineResolver) Amount(ctx context.Context, obj *ledger.TransactionLine) (*scalars.Decimal, error) {
 	panic(fmt.Errorf("not implemented: Amount - amount"))
 }
 

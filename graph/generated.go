@@ -15,7 +15,7 @@ import (
 	"github.com/99designs/gqlgen/graphql/introspection"
 	ledger "github.com/m-rap/ledger-go"
 	"github.com/m-rap/ledger-go/graph/model"
-	graph "github.com/m-rap/ledger-go/graph/scalars"
+	"github.com/m-rap/ledger-go/graph/scalars"
 	gqlparser "github.com/vektah/gqlparser/v2"
 	"github.com/vektah/gqlparser/v2/ast"
 )
@@ -70,8 +70,8 @@ type ComplexityRoot struct {
 
 	Query struct {
 		Account        func(childComplexity int, name string) int
-		AccountHistory func(childComplexity int, accountID graph.UUID) int
-		Transactions   func(childComplexity int, year *int, month *int, accountID *graph.UUID) int
+		AccountHistory func(childComplexity int, accountID scalars.UUID) int
+		Transactions   func(childComplexity int, year *int, month *int, accountID *scalars.UUID) int
 	}
 
 	Transaction struct {
@@ -97,20 +97,20 @@ type ComplexityRoot struct {
 // region    ************************** generated!.gotpl **************************
 
 type AccountResolver interface {
-	ID(ctx context.Context, obj *ledger.Account) (*graph.UUID, error)
+	ID(ctx context.Context, obj *ledger.Account) (*scalars.UUID, error)
 
-	Time(ctx context.Context, obj *ledger.Account) (*graph.Time, error)
-	LatestHistID(ctx context.Context, obj *ledger.Account) (*graph.UUID, error)
+	Time(ctx context.Context, obj *ledger.Account) (*scalars.Time, error)
+	LatestHistID(ctx context.Context, obj *ledger.Account) (*scalars.UUID, error)
 	History(ctx context.Context, obj *ledger.Account) ([]*ledger.AccountHistory, error)
 }
 type AccountHistoryResolver interface {
-	ID(ctx context.Context, obj *ledger.AccountHistory) (*graph.UUID, error)
-	AccountID(ctx context.Context, obj *ledger.AccountHistory) (*graph.UUID, error)
-	PrevHistID(ctx context.Context, obj *ledger.AccountHistory) (*graph.UUID, error)
+	ID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error)
+	AccountID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error)
+	PrevHistID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error)
 	Op(ctx context.Context, obj *ledger.AccountHistory) (string, error)
 
-	ParentID(ctx context.Context, obj *ledger.AccountHistory) (*graph.UUID, error)
-	ChangedAt(ctx context.Context, obj *ledger.AccountHistory) (*graph.Time, error)
+	ParentID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error)
+	ChangedAt(ctx context.Context, obj *ledger.AccountHistory) (*scalars.Time, error)
 }
 type MutationResolver interface {
 	AddAccount(ctx context.Context, input model.CreateAccountInput) (*ledger.Account, error)
@@ -120,20 +120,20 @@ type MutationResolver interface {
 }
 type QueryResolver interface {
 	Account(ctx context.Context, name string) (*ledger.Account, error)
-	AccountHistory(ctx context.Context, accountID graph.UUID) ([]*ledger.AccountHistory, error)
-	Transactions(ctx context.Context, year *int, month *int, accountID *graph.UUID) ([]*ledger.Transaction, error)
+	AccountHistory(ctx context.Context, accountID scalars.UUID) ([]*ledger.AccountHistory, error)
+	Transactions(ctx context.Context, year *int, month *int, accountID *scalars.UUID) ([]*ledger.Transaction, error)
 }
 type TransactionResolver interface {
-	ID(ctx context.Context, obj *ledger.Transaction) (*graph.UUID, error)
+	ID(ctx context.Context, obj *ledger.Transaction) (*scalars.UUID, error)
 
-	Time(ctx context.Context, obj *ledger.Transaction) (*graph.Time, error)
+	Time(ctx context.Context, obj *ledger.Transaction) (*scalars.Time, error)
 }
 type TransactionLineResolver interface {
-	ID(ctx context.Context, obj *ledger.TransactionLine) (*graph.UUID, error)
-	TransactionID(ctx context.Context, obj *ledger.TransactionLine) (*graph.UUID, error)
-	AccountID(ctx context.Context, obj *ledger.TransactionLine) (*graph.UUID, error)
+	ID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error)
+	TransactionID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error)
+	AccountID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error)
 
-	Amount(ctx context.Context, obj *ledger.TransactionLine) (*graph.Decimal, error)
+	Amount(ctx context.Context, obj *ledger.TransactionLine) (*scalars.Decimal, error)
 }
 
 // endregion ************************** generated!.gotpl **************************
@@ -300,7 +300,7 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 			return 0, false
 		}
 
-		return e.ComplexityRoot.Query.AccountHistory(childComplexity, args["accountID"].(graph.UUID)), true
+		return e.ComplexityRoot.Query.AccountHistory(childComplexity, args["accountID"].(scalars.UUID)), true
 
 	case "Query.transactions":
 		if e.ComplexityRoot.Query.Transactions == nil {
@@ -312,7 +312,7 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 			return 0, false
 		}
 
-		return e.ComplexityRoot.Query.Transactions(childComplexity, args["year"].(*int), args["month"].(*int), args["accountID"].(*graph.UUID)), true
+		return e.ComplexityRoot.Query.Transactions(childComplexity, args["year"].(*int), args["month"].(*int), args["accountID"].(*scalars.UUID)), true
 
 	case "Transaction.description":
 		if e.ComplexityRoot.Transaction.Description == nil {
@@ -752,7 +752,7 @@ func (ec *executionContext) field_Query_accountHistory_args(ctx context.Context,
 	var err error
 	args := map[string]any{}
 	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "accountID",
-		func(ctx context.Context, v any) (graph.UUID, error) {
+		func(ctx context.Context, v any) (scalars.UUID, error) {
 			return ec.unmarshalNUUID2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, v)
 		})
 	if err != nil {
@@ -796,7 +796,7 @@ func (ec *executionContext) field_Query_transactions_args(ctx context.Context, r
 	}
 	args["month"] = arg1
 	arg2, err := graphql.ProcessArgField(ctx, rawArgs, "accountID",
-		func(ctx context.Context, v any) (*graph.UUID, error) {
+		func(ctx context.Context, v any) (*scalars.UUID, error) {
 			return ec.unmarshalOUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, v)
 		})
 	if err != nil {
@@ -892,7 +892,7 @@ func (ec *executionContext) _Account_id(ctx context.Context, field graphql.Colle
 			return ec.Resolvers.Account().ID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -970,7 +970,7 @@ func (ec *executionContext) _Account_time(ctx context.Context, field graphql.Col
 			return ec.Resolvers.Account().Time(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.Time) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.Time) graphql.Marshaler {
 			return ec.marshalNTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx, selections, v)
 		},
 		true,
@@ -993,7 +993,7 @@ func (ec *executionContext) _Account_latestHistID(ctx context.Context, field gra
 			return ec.Resolvers.Account().LatestHistID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1048,7 +1048,7 @@ func (ec *executionContext) _AccountHistory_id(ctx context.Context, field graphq
 			return ec.Resolvers.AccountHistory().ID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1071,7 +1071,7 @@ func (ec *executionContext) _AccountHistory_accountID(ctx context.Context, field
 			return ec.Resolvers.AccountHistory().AccountID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1094,7 +1094,7 @@ func (ec *executionContext) _AccountHistory_prevHistID(ctx context.Context, fiel
 			return ec.Resolvers.AccountHistory().PrevHistID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalOUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1163,7 +1163,7 @@ func (ec *executionContext) _AccountHistory_parentID(ctx context.Context, field 
 			return ec.Resolvers.AccountHistory().ParentID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalOUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1186,7 +1186,7 @@ func (ec *executionContext) _AccountHistory_changedAt(ctx context.Context, field
 			return ec.Resolvers.AccountHistory().ChangedAt(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.Time) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.Time) graphql.Marshaler {
 			return ec.marshalNTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx, selections, v)
 		},
 		true,
@@ -1427,7 +1427,7 @@ func (ec *executionContext) _Query_accountHistory(ctx context.Context, field gra
 		},
 		func(ctx context.Context) (any, error) {
 			fc := graphql.GetFieldContext(ctx)
-			return ec.Resolvers.Query().AccountHistory(ctx, fc.Args["accountID"].(graph.UUID))
+			return ec.Resolvers.Query().AccountHistory(ctx, fc.Args["accountID"].(scalars.UUID))
 		},
 		nil,
 		func(ctx context.Context, selections ast.SelectionSet, v []*ledger.AccountHistory) graphql.Marshaler {
@@ -1471,7 +1471,7 @@ func (ec *executionContext) _Query_transactions(ctx context.Context, field graph
 		},
 		func(ctx context.Context) (any, error) {
 			fc := graphql.GetFieldContext(ctx)
-			return ec.Resolvers.Query().Transactions(ctx, fc.Args["year"].(*int), fc.Args["month"].(*int), fc.Args["accountID"].(*graph.UUID))
+			return ec.Resolvers.Query().Transactions(ctx, fc.Args["year"].(*int), fc.Args["month"].(*int), fc.Args["accountID"].(*scalars.UUID))
 		},
 		nil,
 		func(ctx context.Context, selections ast.SelectionSet, v []*ledger.Transaction) graphql.Marshaler {
@@ -1593,7 +1593,7 @@ func (ec *executionContext) _Transaction_id(ctx context.Context, field graphql.C
 			return ec.Resolvers.Transaction().ID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1662,7 +1662,7 @@ func (ec *executionContext) _Transaction_time(ctx context.Context, field graphql
 			return ec.Resolvers.Transaction().Time(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.Time) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.Time) graphql.Marshaler {
 			return ec.marshalNTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx, selections, v)
 		},
 		true,
@@ -1717,7 +1717,7 @@ func (ec *executionContext) _TransactionLine_id(ctx context.Context, field graph
 			return ec.Resolvers.TransactionLine().ID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1740,7 +1740,7 @@ func (ec *executionContext) _TransactionLine_transactionID(ctx context.Context, 
 			return ec.Resolvers.TransactionLine().TransactionID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1763,7 +1763,7 @@ func (ec *executionContext) _TransactionLine_accountID(ctx context.Context, fiel
 			return ec.Resolvers.TransactionLine().AccountID(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 			return ec.marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx, selections, v)
 		},
 		true,
@@ -1818,7 +1818,7 @@ func (ec *executionContext) _TransactionLine_amount(ctx context.Context, field g
 			return ec.Resolvers.TransactionLine().Amount(ctx, obj)
 		},
 		nil,
-		func(ctx context.Context, selections ast.SelectionSet, v *graph.Decimal) graphql.Marshaler {
+		func(ctx context.Context, selections ast.SelectionSet, v *scalars.Decimal) graphql.Marshaler {
 			return ec.marshalNDecimal2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx, selections, v)
 		},
 		true,
@@ -3982,23 +3982,23 @@ func (ec *executionContext) unmarshalNCreateAccountInput2githubᚗcomᚋmᚑrap�
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) unmarshalNDecimal2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx context.Context, v any) (graph.Decimal, error) {
-	var res graph.Decimal
+func (ec *executionContext) unmarshalNDecimal2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx context.Context, v any) (scalars.Decimal, error) {
+	var res scalars.Decimal
 	err := res.UnmarshalGQL(v)
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) marshalNDecimal2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx context.Context, sel ast.SelectionSet, v graph.Decimal) graphql.Marshaler {
+func (ec *executionContext) marshalNDecimal2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx context.Context, sel ast.SelectionSet, v scalars.Decimal) graphql.Marshaler {
 	return v
 }
 
-func (ec *executionContext) unmarshalNDecimal2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx context.Context, v any) (*graph.Decimal, error) {
-	var res = new(graph.Decimal)
+func (ec *executionContext) unmarshalNDecimal2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx context.Context, v any) (*scalars.Decimal, error) {
+	var res = new(scalars.Decimal)
 	err := res.UnmarshalGQL(v)
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) marshalNDecimal2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx context.Context, sel ast.SelectionSet, v *graph.Decimal) graphql.Marshaler {
+func (ec *executionContext) marshalNDecimal2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐDecimal(ctx context.Context, sel ast.SelectionSet, v *scalars.Decimal) graphql.Marshaler {
 	if v == nil {
 		graphql.AddInvalidNullError(ctx, "Decimal!")
 		return graphql.Null
@@ -4025,13 +4025,13 @@ func (ec *executionContext) marshalNString2string(ctx context.Context, sel ast.S
 	return res
 }
 
-func (ec *executionContext) unmarshalNTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx context.Context, v any) (*graph.Time, error) {
-	var res = new(graph.Time)
+func (ec *executionContext) unmarshalNTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx context.Context, v any) (*scalars.Time, error) {
+	var res = new(scalars.Time)
 	err := res.UnmarshalGQL(v)
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) marshalNTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx context.Context, sel ast.SelectionSet, v *graph.Time) graphql.Marshaler {
+func (ec *executionContext) marshalNTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx context.Context, sel ast.SelectionSet, v *scalars.Time) graphql.Marshaler {
 	if v == nil {
 		graphql.AddInvalidNullError(ctx, "Time!")
 		return graphql.Null
@@ -4102,23 +4102,23 @@ func (ec *executionContext) unmarshalNTransactionLineInput2ᚖgithubᚗcomᚋm�
 	return &res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) unmarshalNUUID2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, v any) (graph.UUID, error) {
-	var res graph.UUID
+func (ec *executionContext) unmarshalNUUID2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, v any) (scalars.UUID, error) {
+	var res scalars.UUID
 	err := res.UnmarshalGQL(v)
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) marshalNUUID2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, sel ast.SelectionSet, v graph.UUID) graphql.Marshaler {
+func (ec *executionContext) marshalNUUID2githubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, sel ast.SelectionSet, v scalars.UUID) graphql.Marshaler {
 	return v
 }
 
-func (ec *executionContext) unmarshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, v any) (*graph.UUID, error) {
-	var res = new(graph.UUID)
+func (ec *executionContext) unmarshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, v any) (*scalars.UUID, error) {
+	var res = new(scalars.UUID)
 	err := res.UnmarshalGQL(v)
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, sel ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+func (ec *executionContext) marshalNUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, sel ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 	if v == nil {
 		graphql.AddInvalidNullError(ctx, "UUID!")
 		return graphql.Null
@@ -4358,32 +4358,32 @@ func (ec *executionContext) marshalOString2ᚖstring(ctx context.Context, sel as
 	return res
 }
 
-func (ec *executionContext) unmarshalOTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx context.Context, v any) (*graph.Time, error) {
+func (ec *executionContext) unmarshalOTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx context.Context, v any) (*scalars.Time, error) {
 	if v == nil {
 		return nil, nil
 	}
-	var res = new(graph.Time)
+	var res = new(scalars.Time)
 	err := res.UnmarshalGQL(v)
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) marshalOTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx context.Context, sel ast.SelectionSet, v *graph.Time) graphql.Marshaler {
+func (ec *executionContext) marshalOTime2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐTime(ctx context.Context, sel ast.SelectionSet, v *scalars.Time) graphql.Marshaler {
 	if v == nil {
 		return graphql.Null
 	}
 	return v
 }
 
-func (ec *executionContext) unmarshalOUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, v any) (*graph.UUID, error) {
+func (ec *executionContext) unmarshalOUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, v any) (*scalars.UUID, error) {
 	if v == nil {
 		return nil, nil
 	}
-	var res = new(graph.UUID)
+	var res = new(scalars.UUID)
 	err := res.UnmarshalGQL(v)
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
-func (ec *executionContext) marshalOUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, sel ast.SelectionSet, v *graph.UUID) graphql.Marshaler {
+func (ec *executionContext) marshalOUUID2ᚖgithubᚗcomᚋmᚑrapᚋledgerᚑgoᚋgraphᚋscalarsᚐUUID(ctx context.Context, sel ast.SelectionSet, v *scalars.UUID) graphql.Marshaler {
 	if v == nil {
 		return graphql.Null
 	}

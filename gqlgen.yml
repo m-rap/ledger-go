@@ -1,3 +1,5 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/99designs/gqlgen/master/graphql/schema.json
+
 schema:
   - graph/schema.graphqls
 
@@ -14,6 +16,8 @@ resolver:
   dir: graph
   package: graph
   filename_template: "{name}.resolvers.go"
+
+autobind: []
 
 models:
   UUID:

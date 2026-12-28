@@ -3,12 +3,12 @@
 package model
 
 import (
-	graph "github.com/m-rap/ledger-go/graph/scalars"
+	"github.com/m-rap/ledger-go/graph/scalars"
 )
 
 type CreateAccountInput struct {
-	Name     string      `json:"name"`
-	ParentID *graph.UUID `json:"parentID,omitempty"`
+	Name     string        `json:"name"`
+	ParentID *scalars.UUID `json:"parentID,omitempty"`
 }
 
 type Mutation struct {
@@ -18,24 +18,24 @@ type Query struct {
 }
 
 type ReversalInput struct {
-	TransactionID graph.UUID  `json:"transactionID"`
-	Reason        string      `json:"reason"`
-	At            *graph.Time `json:"at,omitempty"`
+	TransactionID scalars.UUID  `json:"transactionID"`
+	Reason        string        `json:"reason"`
+	At            *scalars.Time `json:"at,omitempty"`
 }
 
 type TransactionLineInput struct {
-	TransactionID *graph.UUID   `json:"transactionID,omitempty"`
-	Ref           string        `json:"ref"`
-	Description   *string       `json:"description,omitempty"`
-	Time          *graph.Time   `json:"time,omitempty"`
-	AccountID     graph.UUID    `json:"accountID"`
-	Amount        graph.Decimal `json:"amount"`
-	Note          *string       `json:"note,omitempty"`
+	TransactionID *scalars.UUID   `json:"transactionID,omitempty"`
+	Ref           string          `json:"ref"`
+	Description   *string         `json:"description,omitempty"`
+	Time          *scalars.Time   `json:"time,omitempty"`
+	AccountID     scalars.UUID    `json:"accountID"`
+	Amount        scalars.Decimal `json:"amount"`
+	Note          *string         `json:"note,omitempty"`
 }
 
 type UpdateAccountInput struct {
-	AccountID  graph.UUID  `json:"accountID"`
-	PrevHistID graph.UUID  `json:"prevHistID"`
-	Name       string      `json:"name"`
-	ParentID   *graph.UUID `json:"parentID,omitempty"`
+	AccountID  scalars.UUID  `json:"accountID"`
+	PrevHistID scalars.UUID  `json:"prevHistID"`
+	Name       string        `json:"name"`
+	ParentID   *scalars.UUID `json:"parentID,omitempty"`
 }
