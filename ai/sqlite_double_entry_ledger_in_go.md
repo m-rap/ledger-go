@@ -1,6 +1,12 @@
-# SQLite Double-Entry Ledger in Go
+# SQLite Double-Entry Ledger in Go (`github.com/m-rap/ledger-go`)
 
 Here is a Go implementation using SQLite (`database/sql` + `github.com/mattn/go-sqlite3`) and `github.com/shopspring/decimal` that uses an append-only `account_history` table with a `current_account` view as the source of truth for accounts.
+
+## Module & Layout
+
+* **Module path (`go.mod`):** `github.com/m-rap/ledger-go`
+* **Root package:** `package ledger` (no `/ledger` subpackage path needed when importing `github.com/m-rap/ledger-go`)
+* **GraphQL package:** `graph/` (generated input models live in `graph/model/models_gen.go` to avoid redeclarations in root `package ledger`)
 
 ## Schema & Model Notes
 
@@ -10,7 +16,7 @@ Here is a Go implementation using SQLite (`database/sql` + `github.com/mattn/go-
 * **Foreign keys & UUIDs:** Enables `PRAGMA foreign_keys = ON;` on open and stores UUIDs as 16-byte `BLOB`s (`uuid.UUID[:]`). Because SQLite foreign keys cannot reference a `VIEW` directly, `AddTransactions` validates that each `account_id` exists in `current_account` inside the write transaction.
 * **`TransactionLine` embedding:** Keeps your struct names while populating `TransactionID` / `AccountID` explicitly.
 
-## Ledger Implementation (`ledger/store.go`)
+## Ledger Implementation (`store.go`)
 
 ```go
 package ledger
@@ -745,7 +751,51 @@ rev, err := store.Reversal(ctx, txs[0].ID, "customer refund", now)
 
 A GraphQL layer built with **`gqlgen`** (`github.com/99designs/gqlgen`), using custom scalars for `UUID`, `Decimal` (`shopspring/decimal`), and `Time` so money and IDs never lose precision in JSON.
 
-### 1. GraphQL Schema (`graph/schema.graphqls`)
+### 1. `gqlgen.yml`
+
+```yaml
+schema:
+  - graph/schema.graphqls
+
+exec:
+  filename: graph/generated.go
+  package: graph
+
+model:
+  filename: graph/model/models_gen.go
+  package: model
+
+resolver:
+  layout: follow-schema
+  dir: graph
+  package: graph
+  filename_template: "{name}.resolvers.go"
+
+models:
+  UUID:
+    model:
+      - github.com/google/uuid.UUID
+  Decimal:
+    model:
+      - github.com/shopspring/decimal.Decimal
+  Time:
+    model:
+      - time.Time
+  Account:
+    model:
+      - github.com/m-rap/ledger-go.Account
+  AccountHistory:
+    model:
+      - github.com/m-rap/ledger-go.AccountHistory
+  Transaction:
+    model:
+      - github.com/m-rap/ledger-go.Transaction
+  TransactionLine:
+    model:
+      - github.com/m-rap/ledger-go.TransactionLine
+```
+
+### 2. GraphQL Schema (`graph/schema.graphqls`)
 
 ```graphql
 scalar UUID
@@ -830,7 +880,7 @@ type Mutation {
 }
 ```
 
-### 2. Custom Scalars (`graph/scalars.go`)
+### 3. Custom Scalars (`graph/scalars.go`)
 
 ```go
 package graph
@@ -890,21 +940,21 @@ func UnmarshalTime(v any) (time.Time, error) {
 }
 ```
 
-Bind those scalars in `gqlgen.yml`:
+### 4. Resolver Root (`graph/resolver.go`)
 
-```yaml
-models:
-  UUID:
-    model: yourmodule/graph.UUID
-  Decimal:
-    model: yourmodule/graph.Decimal
-  Time:
-    model: yourmodule/graph.Time
+```go
+package graph
+
+import ledger "github.com/m-rap/ledger-go"
+
+type Resolver struct {
+	Store *ledger.Store
+}
 ```
 
-*(Alternatively, point them directly to `github.com/google/uuid.UUID`, `github.com/shopspring/decimal.Decimal`, and `time.Time` if you register the marshal functions or alias them via `gqlgen`'s `Marshal*`/`Unmarshal*` naming convention.)*
+### 5. Generated Resolver Implementations (`graph/schema.resolvers.go`)
 
-### 3. Resolver (`graph/resolver.go`)
+After running `go run github.com/99designs/gqlgen generate`, implement the methods in `graph/schema.resolvers.go` (modern `gqlgen` generates `*Resolver` methods rather than separate `queryResolver`/`mutationResolver` structs):
 
 ```go
 package graph
@@ -916,16 +966,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"yourmodule/ledger"
+	ledger "github.com/m-rap/ledger-go"
+	"github.com/m-rap/ledger-go/graph/model"
 )
-
-type Resolver struct {
-	Store *ledger.Store
-}
 
 // Queries
 
-func (r *queryResolver) Account(ctx context.Context, name string) (*ledger.Account, error) {
+func (r *Resolver) Account(ctx context.Context, name string) (*ledger.Account, error) {
 	acc, err := r.Store.GetAccount(ctx, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -936,11 +983,11 @@ func (r *queryResolver) Account(ctx context.Context, name string) (*ledger.Accou
 	return &acc, nil
 }
 
-func (r *queryResolver) AccountHistory(ctx context.Context, accountID uuid.UUID) ([]ledger.AccountHistory, error) {
+func (r *Resolver) AccountHistory(ctx context.Context, accountID uuid.UUID) ([]ledger.AccountHistory, error) {
 	return r.Store.GetAccountHistory(ctx, accountID)
 }
 
-func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int, accountID *uuid.UUID) ([]ledger.Transaction, error) {
+func (r *Resolver) Transactions(ctx context.Context, year *int, month *int, accountID *uuid.UUID) ([]ledger.Transaction, error) {
 	var y, m int
 	var accID uuid.UUID
 	if year != nil {
@@ -957,7 +1004,7 @@ func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int,
 
 // Mutations
 
-func (r *mutationResolver) AddAccount(ctx context.Context, input CreateAccountInput) (*ledger.Account, error) {
+func (r *Resolver) AddAccount(ctx context.Context, input model.CreateAccountInput) (*ledger.Account, error) {
 	acc := ledger.Account{
 		ID:   uuid.New(),
 		Name: input.Name,
@@ -973,7 +1020,7 @@ func (r *mutationResolver) AddAccount(ctx context.Context, input CreateAccountIn
 	return &created, nil
 }
 
-func (r *mutationResolver) UpdateAccount(ctx context.Context, input UpdateAccountInput) (*ledger.Account, error) {
+func (r *Resolver) UpdateAccount(ctx context.Context, input model.UpdateAccountInput) (*ledger.Account, error) {
 	updated, err := r.Store.UpdateAccount(ctx, input.AccountID, input.Name, input.ParentID, "graphql", "update via api")
 	if err != nil {
 		return nil, err
@@ -981,7 +1028,7 @@ func (r *mutationResolver) UpdateAccount(ctx context.Context, input UpdateAccoun
 	return &updated, nil
 }
 
-func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*TransactionLineInput) ([]ledger.Transaction, error) {
+func (r *Resolver) AddTransactions(ctx context.Context, lines []*model.TransactionLineInput) ([]ledger.Transaction, error) {
 	in := make([]ledger.TransactionLine, 0, len(lines))
 	for _, l := range lines {
 		var txID uuid.UUID
@@ -1016,7 +1063,7 @@ func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*Transac
 	return r.Store.AddTransactions(ctx, in)
 }
 
-func (r *mutationResolver) ReverseTransaction(ctx context.Context, input ReversalInput) (*ledger.Transaction, error) {
+func (r *Resolver) ReverseTransaction(ctx context.Context, input model.ReversalInput) (*ledger.Transaction, error) {
 	at := time.Now().UTC()
 	if input.At != nil {
 		at = input.At.UTC()
@@ -1029,12 +1076,12 @@ func (r *mutationResolver) ReverseTransaction(ctx context.Context, input Reversa
 }
 
 // Field resolver for Account.history
-func (r *accountResolver) History(ctx context.Context, obj *ledger.Account) ([]ledger.AccountHistory, error) {
+func (r *Resolver) History(ctx context.Context, obj *ledger.Account) ([]ledger.AccountHistory, error) {
 	return r.Store.GetAccountHistory(ctx, obj.ID)
 }
 ```
 
-### 4. HTTP Server (`cmd/server/main.go`)
+### 6. HTTP Server (`cmd/server/main.go`)
 
 ```go
 package main
@@ -1046,8 +1093,8 @@ import (
 
 	"github.com/99designs/gqlgen/graphql/handler"
 	"github.com/99designs/gqlgen/graphql/playground"
-	"yourmodule/graph"
-	"yourmodule/ledger"
+	ledger "github.com/m-rap/ledger-go"
+	"github.com/m-rap/ledger-go/graph"
 )
 
 func main() {
@@ -1072,7 +1119,9 @@ func main() {
 ### Setup Commands
 
 ```bash
+rm -f model_gen.go graph/model_gen.go
 go get github.com/99designs/gqlgen
 go run github.com/99designs/gqlgen generate
+go build ./...
 go run ./cmd/server
 ```
