@@ -15,7 +15,7 @@ import (
 const schemaSQL = `
 PRAGMA foreign_keys = ON;
 
-CREATE TABLE IF NOT EXISTS transaction (
+CREATE TABLE IF NOT EXISTS ldg_transaction (
 	id BLOB PRIMARY KEY,
 	ref TEXT NOT NULL,
 	description TEXT,
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS transaction (
 	month INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS account_history (
+CREATE TABLE IF NOT EXISTS ldg_account_history (
 	id BLOB PRIMARY KEY,
 	account_id BLOB NOT NULL,
 	prev_hist_id BLOB UNIQUE,
@@ -34,10 +34,10 @@ CREATE TABLE IF NOT EXISTS account_history (
 	changed_by TEXT,
 	reason TEXT,
 	datetime_ms INTEGER NOT NULL,
-	FOREIGN KEY (prev_hist_id) REFERENCES account_history(id)
+	FOREIGN KEY (prev_hist_id) REFERENCES ldg_account_history(id)
 );
 
-CREATE VIEW IF NOT EXISTS current_account AS
+CREATE VIEW IF NOT EXISTS ldg_current_account AS
 SELECT
 	h.account_id AS id,
 	h.id AS hist_id,
@@ -46,31 +46,31 @@ SELECT
 	h.parent_id,
 	(
 		SELECT MIN(c.datetime_ms)
-		FROM account_history c
+		FROM ldg_account_history c
 		WHERE c.account_id = h.account_id
 	) AS datetime_ms,
 	h.datetime_ms AS updated_ms
-FROM account_history h
+FROM ldg_account_history h
 WHERE NOT EXISTS (
 	SELECT 1
-	FROM account_history next_h
+	FROM ldg_account_history next_h
 	WHERE next_h.prev_hist_id = h.id
 );
 
-CREATE TABLE IF NOT EXISTS transaction_line (
+CREATE TABLE IF NOT EXISTS ldg_transaction_line (
 	id BLOB PRIMARY KEY,
 	transaction_id BLOB NOT NULL,
 	account_id BLOB NOT NULL,
 	amount TEXT NOT NULL,
 	note TEXT,
-	FOREIGN KEY (transaction_id) REFERENCES transaction(id) ON DELETE CASCADE
+	FOREIGN KEY (transaction_id) REFERENCES ldg_transaction(id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_transaction_year_month ON transaction(year, month);
-CREATE INDEX IF NOT EXISTS idx_line_transaction_id ON transaction_line(transaction_id);
-CREATE INDEX IF NOT EXISTS idx_line_account_id ON transaction_line(account_id);
-CREATE INDEX IF NOT EXISTS idx_account_history_account_id ON account_history(account_id, datetime_ms);
-CREATE INDEX IF NOT EXISTS idx_account_history_prev_hist_id ON account_history(prev_hist_id);
+CREATE INDEX IF NOT EXISTS idx_transaction_year_month ON ldg_transaction(year, month);
+CREATE INDEX IF NOT EXISTS idx_line_transaction_id ON ldg_transaction_line(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_line_account_id ON ldg_transaction_line(account_id);
+CREATE INDEX IF NOT EXISTS idx_account_history_account_id ON ldg_account_history(account_id, datetime_ms);
+CREATE INDEX IF NOT EXISTS idx_account_history_prev_hist_id ON ldg_account_history(prev_hist_id);
 `
 
 type Transaction struct {
@@ -165,7 +165,7 @@ func (s *Store) ensureRootAccount(ctx context.Context, name string, ts time.Time
 	})
 }
 
-// AddAccount appends a CREATE entry to account_history with prev_hist_id = NULL.
+// AddAccount appends a CREATE entry to ldg_account_history with prev_hist_id = NULL.
 func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 	if acc.Name == "" {
 		return Account{}, errors.New("account name is required")
@@ -199,7 +199,7 @@ func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 	var existingID []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT id FROM current_account WHERE name = ? LIMIT 1`,
+		`SELECT id FROM ldg_current_account WHERE name = ? LIMIT 1`,
 		acc.Name,
 	).Scan(&existingID)
 	if err == nil {
@@ -211,7 +211,7 @@ func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 
 	_, err = txDB.ExecContext(
 		ctx,
-		`INSERT INTO account_history
+		`INSERT INTO ldg_account_history
 			(id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
 		 VALUES (?, ?, NULL, 'CREATE', ?, ?, 'system', 'initial creation', ?)`,
 		acc.HistID[:], acc.ID[:], acc.Name, parentBlob, acc.Time.UnixMilli(),
@@ -245,7 +245,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 	var prevHistBytes []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT hist_id FROM current_account WHERE id = ?`,
+		`SELECT hist_id FROM ldg_current_account WHERE id = ?`,
 		id[:],
 	).Scan(&prevHistBytes)
 	if err != nil {
@@ -256,7 +256,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 	var conflictID []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT id FROM current_account WHERE name = ? AND id != ? LIMIT 1`,
+		`SELECT id FROM ldg_current_account WHERE name = ? AND id != ? LIMIT 1`,
 		newName, id[:],
 	).Scan(&conflictID)
 	if err == nil {
@@ -274,7 +274,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 	histID := uuid.New()
 	_, err = txDB.ExecContext(
 		ctx,
-		`INSERT INTO account_history
+		`INSERT INTO ldg_account_history
 			(id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
 		 VALUES (?, ?, ?, 'UPDATE', ?, ?, ?, ?, ?)`,
 		histID[:], id[:], prevHistBytes, newName, newParentBlob, changedBy, reason, now.UnixMilli(),
@@ -295,7 +295,7 @@ func (s *Store) GetAccountHistory(ctx context.Context, accountID uuid.UUID) ([]A
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms
-		 FROM account_history
+		 FROM ldg_account_history
 		 WHERE account_id = ?
 		 ORDER BY datetime_ms ASC, id ASC`,
 		accountID[:],
@@ -351,7 +351,7 @@ func (s *Store) GetAccount(ctx context.Context, name string) (Account, error) {
 	row := s.db.QueryRowContext(
 		ctx,
 		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
-		 FROM current_account
+		 FROM ldg_current_account
 		 WHERE name = ?`,
 		name,
 	)
@@ -362,7 +362,7 @@ func (s *Store) GetAccountByID(ctx context.Context, id uuid.UUID) (Account, erro
 	row := s.db.QueryRowContext(
 		ctx,
 		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
-		 FROM current_account
+		 FROM ldg_current_account
 		 WHERE id = ?`,
 		id[:],
 	)
@@ -411,7 +411,7 @@ func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Accoun
 
 // AddTransactions groups lines by TransactionID (creating a new UUID if missing),
 // verifies double-entry balance (sum of Amount == 0 per transaction), checks that
-// referenced accounts exist in current_account, and writes everything atomically.
+// referenced accounts exist in ldg_current_account, and writes everything atomically.
 func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([]Transaction, error) {
 	if len(lines) == 0 {
 		return nil, errors.New("transactionlines cannot be empty")
@@ -469,7 +469,7 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 
 		_, err := txDB.ExecContext(
 			ctx,
-			`INSERT INTO transaction (id, ref, description, datetime_ms, year, month)
+			`INSERT INTO ldg_transaction (id, ref, description, datetime_ms, year, month)
 			 VALUES (?, ?, ?, ?, ?, ?)`,
 			txID[:], head.Ref, head.Description, ts.UnixMilli(), ts.Year(), int(ts.Month()),
 		)
@@ -482,7 +482,7 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 			var exists int
 			err := txDB.QueryRowContext(
 				ctx,
-				`SELECT 1 FROM current_account WHERE id = ?`,
+				`SELECT 1 FROM ldg_current_account WHERE id = ?`,
 				l.AccountID[:],
 			).Scan(&exists)
 			if err != nil {
@@ -491,7 +491,7 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 
 			_, err = txDB.ExecContext(
 				ctx,
-				`INSERT INTO transaction_line (id, transaction_id, account_id, amount, note)
+				`INSERT INTO ldg_transaction_line (id, transaction_id, account_id, amount, note)
 				 VALUES (?, ?, ?, ?, ?)`,
 				l.ID[:], txID[:], l.AccountID[:], l.Amount.String(), l.Note,
 			)
@@ -529,9 +529,9 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 			t.id, t.ref, t.description, t.datetime_ms,
 			l.id, l.transaction_id, l.account_id, l.amount, l.note,
 			a.id, a.hist_id, a.name, a.parent_id, a.datetime_ms, a.updated_ms
-		FROM transaction t
-		JOIN transaction_line l ON l.transaction_id = t.id
-		JOIN current_account a ON a.id = l.account_id
+		FROM ldg_transaction t
+		JOIN ldg_transaction_line l ON l.transaction_id = t.id
+		JOIN ldg_current_account a ON a.id = l.account_id
 		WHERE 1=1
 	`
 	args := make([]any, 0, 3)
@@ -546,7 +546,7 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 	}
 	if accountID != uuid.Nil {
 		query += ` AND EXISTS (
-			SELECT 1 FROM transaction_line l2
+			SELECT 1 FROM ldg_transaction_line l2
 			WHERE l2.transaction_id = t.id AND l2.account_id = ?
 		)`
 		args = append(args, accountID[:])
@@ -639,8 +639,8 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 	txRows, err := s.db.QueryContext(
 		ctx,
 		`SELECT t.ref, t.description, l.account_id, l.amount, l.note
-		 FROM transaction t
-		 JOIN transaction_line l ON l.transaction_id = t.id
+		 FROM ldg_transaction t
+		 JOIN ldg_transaction_line l ON l.transaction_id = t.id
 		 WHERE t.id = ?`,
 		txID[:],
 	)
