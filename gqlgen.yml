@@ -17,14 +17,11 @@ resolver:
 
 models:
   UUID:
-    model:
-      - github.com/google/uuid.UUID
+    model: github.com/m-rap/ledger-go/graph/scalars.UUID
   Decimal:
-    model:
-      - github.com/shopspring/decimal.Decimal
+    model: github.com/m-rap/ledger-go/graph/scalars.Decimal
   Time:
-    model:
-      - time.Time
+    model: github.com/m-rap/ledger-go/graph/scalars.Time
   Account:
     model:
       - github.com/m-rap/ledger-go.Account
