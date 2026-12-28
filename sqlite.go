@@ -287,7 +287,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 		return Account{}, fmt.Errorf("commit tx: %w", err)
 	}
 
-	return s.getAccountByID(ctx, id)
+	return s.GetAccountByID(ctx, id)
 }
 
 // GetAccountHistory returns the chronological audit trail for an account.
@@ -358,7 +358,7 @@ func (s *Store) GetAccount(ctx context.Context, name string) (Account, error) {
 	return s.scanAccountWithParent(ctx, row)
 }
 
-func (s *Store) getAccountByID(ctx context.Context, id uuid.UUID) (Account, error) {
+func (s *Store) GetAccountByID(ctx context.Context, id uuid.UUID) (Account, error) {
 	row := s.db.QueryRowContext(
 		ctx,
 		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
@@ -400,7 +400,7 @@ func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Accoun
 		if err != nil {
 			return Account{}, fmt.Errorf("parse parent id: %w", err)
 		}
-		parent, err := s.getAccountByID(ctx, pid)
+		parent, err := s.GetAccountByID(ctx, pid)
 		if err != nil {
 			return Account{}, fmt.Errorf("load parent account: %w", err)
 		}
