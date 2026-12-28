@@ -1,4 +1,4 @@
-module github.com/m-rap/savingstracker2-go
+module github.com/m-rap/ledger-go
 
 go 1.26.2
 

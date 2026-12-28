@@ -5,15 +5,15 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/m-rap/savingstracker2-go"
-	"github.com/m-rap/savingstracker2-go/graph"
+	"github.com/m-rap/ledger-go"
+	"github.com/m-rap/ledger-go/graph"
 
 	"github.com/99designs/gqlgen/graphql/handler"
 	"github.com/99designs/gqlgen/graphql/playground"
 )
 
 func main() {
-	store, err := savingstracker2.OpenOrCreate(context.Background(), "./savingstracker2.db")
+	store, err := ledger.OpenOrCreate(context.Background(), "./ledger.db")
 	if err != nil {
 		log.Fatalf("open db: %v", err)
 	}
@@ -23,7 +23,7 @@ func main() {
 		Resolvers: &graph.Resolver{Store: store},
 	}))
 
-	http.Handle("/", playground.Handler("savingstracker2 GraphQL", "/query"))
+	http.Handle("/", playground.Handler("ledger GraphQL", "/query"))
 	http.Handle("/query", srv)
 
 	log.Println("GraphQL server listening on :8080")

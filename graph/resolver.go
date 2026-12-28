@@ -6,18 +6,18 @@ import (
 	"errors"
 	"time"
 
-	"github.com/m-rap/savingstracker2-go"
+	"github.com/m-rap/ledger-go"
 
 	"github.com/google/uuid"
 )
 
 type Resolver struct {
-	Store *savingstracker2.Store
+	Store *ledger.Store
 }
 
 // Queries
 
-func (r *queryResolver) Account(ctx context.Context, name string) (*savingstracker2.Account, error) {
+func (r *queryResolver) Account(ctx context.Context, name string) (*ledger.Account, error) {
 	acc, err := r.Store.GetAccount(ctx, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -28,11 +28,11 @@ func (r *queryResolver) Account(ctx context.Context, name string) (*savingstrack
 	return &acc, nil
 }
 
-func (r *queryResolver) AccountHistory(ctx context.Context, accountID uuid.UUID) ([]savingstracker2.AccountHistory, error) {
+func (r *queryResolver) AccountHistory(ctx context.Context, accountID uuid.UUID) ([]ledger.AccountHistory, error) {
 	return r.Store.GetAccountHistory(ctx, accountID)
 }
 
-func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int, accountID *uuid.UUID) ([]savingstracker2.Transaction, error) {
+func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int, accountID *uuid.UUID) ([]ledger.Transaction, error) {
 	var y, m int
 	var accID uuid.UUID
 	if year != nil {
@@ -49,14 +49,14 @@ func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int,
 
 // Mutations
 
-func (r *mutationResolver) AddAccount(ctx context.Context, input CreateAccountInput) (*savingstracker2.Account, error) {
-	acc := savingstracker2.Account{
+func (r *mutationResolver) AddAccount(ctx context.Context, input CreateAccountInput) (*ledger.Account, error) {
+	acc := ledger.Account{
 		ID:   uuid.New(),
 		Name: input.Name,
 		Time: time.Now().UTC(),
 	}
 	if input.ParentID != nil {
-		acc.Parent = &savingstracker2.Account{ID: *input.ParentID}
+		acc.Parent = &ledger.Account{ID: *input.ParentID}
 	}
 	created, err := r.Store.AddAccount(ctx, acc)
 	if err != nil {
@@ -65,7 +65,7 @@ func (r *mutationResolver) AddAccount(ctx context.Context, input CreateAccountIn
 	return &created, nil
 }
 
-func (r *mutationResolver) UpdateAccount(ctx context.Context, input UpdateAccountInput) (*savingstracker2.Account, error) {
+func (r *mutationResolver) UpdateAccount(ctx context.Context, input UpdateAccountInput) (*ledger.Account, error) {
 	updated, err := r.Store.UpdateAccount(ctx, input.AccountID, input.Name, input.ParentID, "graphql", "update via api")
 	if err != nil {
 		return nil, err
@@ -73,8 +73,8 @@ func (r *mutationResolver) UpdateAccount(ctx context.Context, input UpdateAccoun
 	return &updated, nil
 }
 
-func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*TransactionLineInput) ([]savingstracker2.Transaction, error) {
-	in := make([]savingstracker2.TransactionLine, 0, len(lines))
+func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*TransactionLineInput) ([]ledger.Transaction, error) {
+	in := make([]ledger.TransactionLine, 0, len(lines))
 	for _, l := range lines {
 		var txID uuid.UUID
 		if l.TransactionID != nil {
@@ -91,13 +91,13 @@ func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*Transac
 		if l.Note != nil {
 			note = *l.Note
 		}
-		in = append(in, savingstracker2.TransactionLine{
+		in = append(in, ledger.TransactionLine{
 			ID:            uuid.New(),
 			TransactionID: txID,
 			AccountID:     l.AccountID,
 			Amount:        l.Amount,
 			Note:          note,
-			Transaction: savingstracker2.Transaction{
+			Transaction: ledger.Transaction{
 				ID:          txID,
 				Ref:         l.Ref,
 				Description: desc,
@@ -108,7 +108,7 @@ func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*Transac
 	return r.Store.AddTransactions(ctx, in)
 }
 
-func (r *mutationResolver) ReverseTransaction(ctx context.Context, input ReversalInput) (*savingstracker2.Transaction, error) {
+func (r *mutationResolver) ReverseTransaction(ctx context.Context, input ReversalInput) (*ledger.Transaction, error) {
 	at := time.Now().UTC()
 	if input.At != nil {
 		at = input.At.UTC()
@@ -121,6 +121,6 @@ func (r *mutationResolver) ReverseTransaction(ctx context.Context, input Reversa
 }
 
 // Field resolver for Account.history
-func (r *accountResolver) History(ctx context.Context, obj *savingstracker2.Account) ([]savingstracker2.AccountHistory, error) {
+func (r *accountResolver) History(ctx context.Context, obj *ledger.Account) ([]ledger.AccountHistory, error) {
 	return r.Store.GetAccountHistory(ctx, obj.ID)
 }

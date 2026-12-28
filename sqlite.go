@@ -1,4 +1,4 @@
-package savingstracker2
+package ledger
 
 import (
 	"context"

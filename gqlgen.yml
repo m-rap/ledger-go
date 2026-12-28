@@ -27,13 +27,13 @@ models:
       - time.Time
   Account:
     model:
-      - github.com/m-rap/savingstracker2-go.Account
+      - github.com/m-rap/ledger-go.Account
   AccountHistory:
     model:
-      - github.com/m-rap/savingstracker2-go.AccountHistory
+      - github.com/m-rap/ledger-go.AccountHistory
   Transaction:
     model:
-      - github.com/m-rap/savingstracker2-go.Transaction
+      - github.com/m-rap/ledger-go.Transaction
   TransactionLine:
     model:
-      - github.com/m-rap/savingstracker2-go.TransactionLine
+      - github.com/m-rap/ledger-go.TransactionLine
