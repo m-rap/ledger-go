@@ -1,6 +1,6 @@
 # SQLite Double-Entry Ledger in Go (`github.com/m-rap/ledger-go`)
 
-Here is a Go implementation using SQLite (`database/sql` + `github.com/mattn/go-sqlite3`) and `github.com/shopspring/decimal` that uses an append-only `account_history` table with a `current_account` view as the source of truth for accounts.
+Here is a Go implementation using SQLite (`database/sql` + `github.com/mattn/go-sqlite3`) and `github.com/shopspring/decimal` that uses an append-only `ldg_account_history` table with a `ldg_current_account` view as the source of truth for accounts, scoped by `ledger_id` with a `LedgerRouter` abstraction for future per-ledger database separation.
 
 ## Module & Layout
 
@@ -10,10 +10,12 @@ Here is a Go implementation using SQLite (`database/sql` + `github.com/mattn/go-
 
 ## Schema & Model Notes
 
-* **Append-only `account_history` as source of truth:** Replaces the separate mutable `account` table. Each row stores `prev_hist_id` (forming a linked list of revisions per `account_id`) along with `name` and `parent_id`—no duplicated `old_name` or `old_parent_id` columns.
-* **`current_account` view:** Exposes the latest row per `account_id` (the row whose `id` is not referenced as any other row's `prev_hist_id`) so `GetAccount` and `GetTransactions` can query current state cleanly.
-* **Exact decimal amounts:** `transaction_line.amount` is stored as `TEXT NOT NULL` and mapped to `decimal.Decimal` from `github.com/shopspring/decimal` to avoid floating-point rounding.
-* **Foreign keys & UUIDs:** Enables `PRAGMA foreign_keys = ON;` on open and stores UUIDs as 16-byte `BLOB`s (`uuid.UUID[:]`). Because SQLite foreign keys cannot reference a `VIEW` directly, `AddTransactions` validates that each `account_id` exists in `current_account` inside the write transaction.
+* **Append-only `ldg_account_history` as source of truth:** Each row stores `prev_hist_id` (forming a linked list of revisions per `account_id`) along with `ledger_id`, `name`, and `parent_id`—no duplicated `old_name` or `old_parent_id` columns.
+* **`ldg_current_account` view:** Exposes the latest row per `account_id` (the row whose `id` is not referenced as any other row's `prev_hist_id`) including `ledger_id`, so `GetAccount` and `GetTransactions` can query current state cleanly.
+* **Multi-ledger via `ldg_ledger` + `ledger_id`:** Account name uniqueness, account history, and transactions are scoped to `ledger_id` in the default single-DB setup.
+* **Cross-ledger connector (`ref` as `transfer_id`):** `ref` is treated as the machine `transfer_id` and indexed uniquely per `(ledger_id, ref, leg_kind)`. Human labels belong in `description` or `external_ref`. Reversals preserve `ref` and mark `leg_kind = 'REVERSAL'` with `reverses_tx_id`. For multi-DB setups, `ldg_cross_ledger_transfer` lives in the control DB (since SQLite cannot enforce `FOREIGN KEY` constraints across separate `.db` files).
+* **Exact decimal amounts:** `ldg_transaction_line.amount` is stored as `TEXT NOT NULL` and mapped to `decimal.Decimal` from `github.com/shopspring/decimal` to avoid floating-point rounding.
+* **Foreign keys & UUIDs:** Enables `PRAGMA foreign_keys = ON;` on open, configures WAL + busy timeout via DSN, and stores UUIDs as 16-byte `BLOB`s (`uuid.UUID[:]`). Because SQLite foreign keys cannot reference a `VIEW` directly, `AddTransactions` validates that each `account_id` exists in `ldg_current_account` inside the write transaction.
 * **`TransactionLine` embedding:** Keeps your struct names while populating `TransactionID` / `AccountID` explicitly.
 
 ## Ledger Implementation (`store.go`)
@@ -26,6 +28,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,17 +40,44 @@ import (
 const schemaSQL = `
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS ldg_ledger (
+	id BLOB PRIMARY KEY,
+	slug TEXT NOT NULL UNIQUE,
+	name TEXT NOT NULL,
+	currency TEXT NOT NULL DEFAULT 'USD',
+	created_ms INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS ldg_transaction (
 	id BLOB PRIMARY KEY,
-	ref TEXT NOT NULL,
+	ledger_id BLOB NOT NULL,
+	ref TEXT NOT NULL, -- transfer_id / correlation_id
+	external_ref TEXT,
+	leg_kind TEXT NOT NULL DEFAULT 'POST', -- 'POST' or 'REVERSAL'
+	reverses_tx_id BLOB,
 	description TEXT,
 	datetime_ms INTEGER NOT NULL,
 	year INTEGER NOT NULL,
-	month INTEGER NOT NULL
+	month INTEGER NOT NULL,
+	FOREIGN KEY (ledger_id) REFERENCES ldg_ledger(id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transaction_ledger_ref
+	ON ldg_transaction(ledger_id, ref, leg_kind);
+
+CREATE TABLE IF NOT EXISTS ldg_cross_ledger_transfer (
+	ref TEXT PRIMARY KEY, -- shared transfer_id
+	source_ledger_id BLOB NOT NULL,
+	target_ledger_id BLOB NOT NULL,
+	idempotency_key TEXT UNIQUE,
+	status TEXT NOT NULL, -- 'PENDING', 'POSTED', 'REVERSED', 'FAILED'
+	fx_rate TEXT,
+	created_ms INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS ldg_account_history (
 	id BLOB PRIMARY KEY,
+	ledger_id BLOB NOT NULL,
 	account_id BLOB NOT NULL,
 	prev_hist_id BLOB UNIQUE,
 	action TEXT NOT NULL, -- 'CREATE' or 'UPDATE'
@@ -55,11 +86,13 @@ CREATE TABLE IF NOT EXISTS ldg_account_history (
 	changed_by TEXT,
 	reason TEXT,
 	datetime_ms INTEGER NOT NULL,
+	FOREIGN KEY (ledger_id) REFERENCES ldg_ledger(id),
 	FOREIGN KEY (prev_hist_id) REFERENCES ldg_account_history(id)
 );
 
 CREATE VIEW IF NOT EXISTS ldg_current_account AS
 SELECT
+	h.ledger_id,
 	h.account_id AS id,
 	h.id AS hist_id,
 	h.prev_hist_id,
@@ -87,24 +120,44 @@ CREATE TABLE IF NOT EXISTS ldg_transaction_line (
 	FOREIGN KEY (transaction_id) REFERENCES ldg_transaction(id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_transaction_year_month ON ldg_transaction(year, month);
+CREATE INDEX IF NOT EXISTS idx_transaction_ledger_year_month ON ldg_transaction(ledger_id, year, month);
 CREATE INDEX IF NOT EXISTS idx_line_transaction_id ON ldg_transaction_line(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_line_account_id ON ldg_transaction_line(account_id);
-CREATE INDEX IF NOT EXISTS idx_account_history_account_id ON ldg_account_history(account_id, datetime_ms);
+CREATE INDEX IF NOT EXISTS idx_account_history_ledger_account ON ldg_account_history(ledger_id, account_id, datetime_ms);
 CREATE INDEX IF NOT EXISTS idx_account_history_prev_hist_id ON ldg_account_history(prev_hist_id);
 `
 
+var (
+	ErrLedgerNotFound   = errors.New("ledger not found")
+	ErrAccountConflict  = errors.New("account history conflict")
+	ErrUnbalancedTx     = errors.New("transaction is unbalanced")
+	ErrDuplicateAccount = errors.New("account name already exists in ledger")
+)
+
+type Ledger struct {
+	ID        uuid.UUID
+	Slug      string
+	Name      string
+	Currency  string
+	CreatedAt time.Time
+}
+
 type Transaction struct {
-	ID          uuid.UUID
-	Ref         string
-	Time        time.Time
-	Description string
-	Lines       []TransactionLine
+	ID           uuid.UUID
+	LedgerID     uuid.UUID
+	Ref          string
+	ExternalRef  string
+	LegKind      string // "POST" or "REVERSAL"
+	ReversesTxID *uuid.UUID
+	Time         time.Time
+	Description  string
+	Lines        []TransactionLine
 }
 
 type Account struct {
 	Parent    *Account
 	ID        uuid.UUID
+	LedgerID  uuid.UUID
 	HistID    uuid.UUID
 	Name      string
 	Time      time.Time
@@ -113,6 +166,7 @@ type Account struct {
 
 type AccountHistory struct {
 	ID         uuid.UUID
+	LedgerID   uuid.UUID
 	AccountID  uuid.UUID
 	PrevHistID *uuid.UUID
 	Action     string // "CREATE" or "UPDATE"
@@ -139,55 +193,130 @@ type Store struct {
 
 var initialAccounts = []string{"asset", "equity", "liability", "income", "expense"}
 
-// OpenOrCreate opens (or creates) the SQLite database at dbPath, initializes
-// the schema, and seeds the default root accounts idempotently.
+// BuildSQLiteDSN configures WAL, foreign keys, and busy timeout for go-sqlite3.
+func BuildSQLiteDSN(dbPath string) string {
+	if strings.Contains(dbPath, "?") {
+		return dbPath
+	}
+	q := url.Values{}
+	q.Set("_journal_mode", "WAL")
+	q.Set("_synchronous", "NORMAL")
+	q.Set("_foreign_keys", "ON")
+	q.Set("_busy_timeout", "5000")
+	return dbPath + "?" + q.Encode()
+}
+
+// ConfigurePool sets conservative pool limits for SQLite WAL workloads.
+func ConfigurePool(db *sql.DB) {
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
+	db.SetConnMaxLifetime(30 * time.Minute)
+}
+
+// OpenOrCreate opens (or creates) the SQLite database at dbPath and initializes the schema.
 func OpenOrCreate(ctx context.Context, dbPath string) (*Store, error) {
-	db, err := sql.Open("sqlite3", dbPath)
+	db, err := sql.Open("sqlite3", BuildSQLiteDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite db: %w", err)
 	}
+	ConfigurePool(db)
+
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping sqlite db: %w", err)
 	}
-
 	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-
-	s := &Store{db: db}
-	now := time.Now().UTC()
-	for _, name := range initialAccounts {
-		if _, err := s.ensureRootAccount(ctx, name, now); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("seed account %q: %w", name, err)
-		}
-	}
-	return s, nil
+	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) ensureRootAccount(ctx context.Context, name string, ts time.Time) (Account, error) {
-	existing, err := s.GetAccount(ctx, name)
-	if err == nil {
-		return existing, nil
+// CreateLedger inserts a new ledger and seeds its default root accounts atomically.
+func (s *Store) CreateLedger(ctx context.Context, slug, name, currency string) (Ledger, error) {
+	if slug == "" || name == "" {
+		return Ledger{}, errors.New("ledger slug and name are required")
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return Account{}, err
+	if currency == "" {
+		currency = "USD"
 	}
-	return s.AddAccount(ctx, Account{
-		ID:   uuid.New(),
-		Name: name,
-		Time: ts,
-	})
+	now := time.Now().UTC()
+	l := Ledger{
+		ID:        uuid.New(),
+		Slug:      slug,
+		Name:      name,
+		Currency:  currency,
+		CreatedAt: now,
+	}
+
+	txDB, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Ledger{}, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = txDB.Rollback() }()
+
+	if _, err := txDB.ExecContext(
+		ctx,
+		`INSERT INTO ldg_ledger (id, slug, name, currency, created_ms) VALUES (?, ?, ?, ?, ?)`,
+		l.ID[:], l.Slug, l.Name, l.Currency, now.UnixMilli(),
+	); err != nil {
+		return Ledger{}, fmt.Errorf("insert ledger: %w", err)
+	}
+
+	for _, rootName := range initialAccounts {
+		histID := uuid.New()
+		accID := uuid.New()
+		if _, err := txDB.ExecContext(
+			ctx,
+			`INSERT INTO ldg_account_history
+				(id, ledger_id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
+			 VALUES (?, ?, ?, NULL, 'CREATE', ?, NULL, 'system', 'initial root account', ?)`,
+			histID[:], l.ID[:], accID[:], rootName, now.UnixMilli(),
+		); err != nil {
+			return Ledger{}, fmt.Errorf("seed root %q: %w", rootName, err)
+		}
+	}
+
+	if err := txDB.Commit(); err != nil {
+		return Ledger{}, fmt.Errorf("commit tx: %w", err)
+	}
+	return l, nil
 }
 
-// AddAccount appends a CREATE entry to ldg_account_history with prev_hist_id = NULL.
-func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
+func (s *Store) GetLedgerBySlug(ctx context.Context, slug string) (Ledger, error) {
+	var idBytes []byte
+	var name, currency string
+	var createdMS int64
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, name, currency, created_ms FROM ldg_ledger WHERE slug = ?`,
+		slug,
+	).Scan(&idBytes, &name, &currency, &createdMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Ledger{}, ErrLedgerNotFound
+	}
+	if err != nil {
+		return Ledger{}, err
+	}
+	id, _ := uuid.FromBytes(idBytes)
+	return Ledger{
+		ID:        id,
+		Slug:      slug,
+		Name:      name,
+		Currency:  currency,
+		CreatedAt: time.UnixMilli(createdMS).UTC(),
+	}, nil
+}
+
+// AddAccount appends a CREATE entry to ldg_account_history scoped to ledgerID.
+func (s *Store) AddAccount(ctx context.Context, ledgerID uuid.UUID, acc Account) (Account, error) {
+	if ledgerID == uuid.Nil {
+		return Account{}, errors.New("ledger ID is required")
+	}
 	if acc.Name == "" {
 		return Account{}, errors.New("account name is required")
 	}
@@ -199,6 +328,7 @@ func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 	} else {
 		acc.Time = acc.Time.UTC()
 	}
+	acc.LedgerID = ledgerID
 	acc.UpdatedAt = acc.Time
 	acc.HistID = uuid.New()
 
@@ -216,15 +346,14 @@ func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 	}
 	defer func() { _ = txDB.Rollback() }()
 
-	// Ensure no active account already uses this name.
 	var existingID []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT id FROM ldg_current_account WHERE name = ? LIMIT 1`,
-		acc.Name,
+		`SELECT id FROM ldg_current_account WHERE ledger_id = ? AND name = ? LIMIT 1`,
+		ledgerID[:], acc.Name,
 	).Scan(&existingID)
 	if err == nil {
-		return Account{}, fmt.Errorf("account name %q already exists", acc.Name)
+		return Account{}, fmt.Errorf("%w: %q", ErrDuplicateAccount, acc.Name)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Account{}, fmt.Errorf("check existing account name: %w", err)
@@ -233,24 +362,30 @@ func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 	_, err = txDB.ExecContext(
 		ctx,
 		`INSERT INTO ldg_account_history
-			(id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
-		 VALUES (?, ?, NULL, 'CREATE', ?, ?, 'system', 'initial creation', ?)`,
-		acc.HistID[:], acc.ID[:], acc.Name, parentBlob, acc.Time.UnixMilli(),
+			(id, ledger_id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
+		 VALUES (?, ?, ?, NULL, 'CREATE', ?, ?, 'system', 'initial creation', ?)`,
+		acc.HistID[:], ledgerID[:], acc.ID[:], acc.Name, parentBlob, acc.Time.UnixMilli(),
 	)
 	if err != nil {
 		return Account{}, fmt.Errorf("insert account history: %w", err)
 	}
-
 	if err := txDB.Commit(); err != nil {
 		return Account{}, fmt.Errorf("commit tx: %w", err)
 	}
 	return acc, nil
 }
 
-// UpdateAccount appends an UPDATE entry linked to the current head via prev_hist_id.
-func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string, newParentID *uuid.UUID, changedBy, reason string) (Account, error) {
-	if id == uuid.Nil {
-		return Account{}, errors.New("account ID is required")
+// UpdateAccount appends an UPDATE entry only if the current head matches expectedPrevHistID (when non-nil).
+func (s *Store) UpdateAccount(
+	ctx context.Context,
+	ledgerID, id uuid.UUID,
+	expectedPrevHistID *uuid.UUID,
+	newName string,
+	newParentID *uuid.UUID,
+	changedBy, reason string,
+) (Account, error) {
+	if ledgerID == uuid.Nil || id == uuid.Nil {
+		return Account{}, errors.New("ledger ID and account ID are required")
 	}
 	if newName == "" {
 		return Account{}, errors.New("new account name is required")
@@ -266,22 +401,31 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 	var prevHistBytes []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT hist_id FROM ldg_current_account WHERE id = ?`,
-		id[:],
+		`SELECT hist_id FROM ldg_current_account WHERE ledger_id = ? AND id = ?`,
+		ledgerID[:], id[:],
 	).Scan(&prevHistBytes)
 	if err != nil {
 		return Account{}, fmt.Errorf("load current account for update: %w", err)
 	}
 
-	// Ensure newName is not taken by another active account.
+	if expectedPrevHistID != nil && *expectedPrevHistID != uuid.Nil {
+		currentHistID, err := uuid.FromBytes(prevHistBytes)
+		if err != nil {
+			return Account{}, fmt.Errorf("parse current hist_id: %w", err)
+		}
+		if currentHistID != *expectedPrevHistID {
+			return Account{}, fmt.Errorf("%w: expected %s, got %s", ErrAccountConflict, *expectedPrevHistID, currentHistID)
+		}
+	}
+
 	var conflictID []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT id FROM ldg_current_account WHERE name = ? AND id != ? LIMIT 1`,
-		newName, id[:],
+		`SELECT id FROM ldg_current_account WHERE ledger_id = ? AND name = ? AND id != ? LIMIT 1`,
+		ledgerID[:], newName, id[:],
 	).Scan(&conflictID)
 	if err == nil {
-		return Account{}, fmt.Errorf("account name %q already exists", newName)
+		return Account{}, fmt.Errorf("%w: %q", ErrDuplicateAccount, newName)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Account{}, fmt.Errorf("check account name conflict: %w", err)
@@ -296,30 +440,85 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 	_, err = txDB.ExecContext(
 		ctx,
 		`INSERT INTO ldg_account_history
-			(id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
-		 VALUES (?, ?, ?, 'UPDATE', ?, ?, ?, ?, ?)`,
-		histID[:], id[:], prevHistBytes, newName, newParentBlob, changedBy, reason, now.UnixMilli(),
+			(id, ledger_id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
+		 VALUES (?, ?, ?, ?, 'UPDATE', ?, ?, ?, ?, ?)`,
+		histID[:], ledgerID[:], id[:], prevHistBytes, newName, newParentBlob, changedBy, reason, now.UnixMilli(),
 	)
 	if err != nil {
 		return Account{}, fmt.Errorf("insert account history update: %w", err)
 	}
-
 	if err := txDB.Commit(); err != nil {
 		return Account{}, fmt.Errorf("commit tx: %w", err)
 	}
-
-	return s.GetAccountByID(ctx, id)
+	return s.GetAccountByID(ctx, ledgerID, id)
 }
 
-// GetAccountHistory returns the chronological audit trail for an account.
-func (s *Store) GetAccountHistory(ctx context.Context, accountID uuid.UUID) ([]AccountHistory, error) {
+func (s *Store) GetAccount(ctx context.Context, ledgerID uuid.UUID, name string) (Account, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT ledger_id, id, hist_id, name, parent_id, datetime_ms, updated_ms
+		 FROM ldg_current_account
+		 WHERE ledger_id = ? AND name = ?`,
+		ledgerID[:], name,
+	)
+	return s.scanAccountWithParent(ctx, row)
+}
+
+func (s *Store) GetAccountByID(ctx context.Context, ledgerID, id uuid.UUID) (Account, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT ledger_id, id, hist_id, name, parent_id, datetime_ms, updated_ms
+		 FROM ldg_current_account
+		 WHERE ledger_id = ? AND id = ?`,
+		ledgerID[:], id[:],
+	)
+	return s.scanAccountWithParent(ctx, row)
+}
+
+func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Account, error) {
+	var ledgerBytes, idBytes, histIDBytes, parentBytes []byte
+	var name string
+	var createdMS, updatedMS int64
+
+	if err := row.Scan(&ledgerBytes, &idBytes, &histIDBytes, &name, &parentBytes, &createdMS, &updatedMS); err != nil {
+		return Account{}, err
+	}
+
+	lID, _ := uuid.FromBytes(ledgerBytes)
+	id, _ := uuid.FromBytes(idBytes)
+	histID, _ := uuid.FromBytes(histIDBytes)
+
+	acc := Account{
+		ID:        id,
+		LedgerID:  lID,
+		HistID:    histID,
+		Name:      name,
+		Time:      time.UnixMilli(createdMS).UTC(),
+		UpdatedAt: time.UnixMilli(updatedMS).UTC(),
+	}
+
+	if len(parentBytes) > 0 {
+		pid, err := uuid.FromBytes(parentBytes)
+		if err != nil {
+			return Account{}, fmt.Errorf("parse parent id: %w", err)
+		}
+		parent, err := s.GetAccountByID(ctx, lID, pid)
+		if err != nil {
+			return Account{}, fmt.Errorf("load parent account: %w", err)
+		}
+		acc.Parent = &parent
+	}
+	return acc, nil
+}
+
+func (s *Store) GetAccountHistory(ctx context.Context, ledgerID, accountID uuid.UUID) ([]AccountHistory, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms
+		`SELECT id, ledger_id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms
 		 FROM ldg_account_history
-		 WHERE account_id = ?
+		 WHERE ledger_id = ? AND account_id = ?
 		 ORDER BY datetime_ms ASC, id ASC`,
-		accountID[:],
+		ledgerID[:], accountID[:],
 	)
 	if err != nil {
 		return nil, fmt.Errorf("query account history: %w", err)
@@ -328,22 +527,24 @@ func (s *Store) GetAccountHistory(ctx context.Context, accountID uuid.UUID) ([]A
 
 	var history []AccountHistory
 	for rows.Next() {
-		var idBytes, accBytes, prevBytes, parentBytes []byte
+		var idBytes, lBytes, accBytes, prevBytes, parentBytes []byte
 		var action, name string
 		var changedBy, reason sql.NullString
 		var ms int64
 
 		if err := rows.Scan(
-			&idBytes, &accBytes, &prevBytes, &action,
+			&idBytes, &lBytes, &accBytes, &prevBytes, &action,
 			&name, &parentBytes, &changedBy, &reason, &ms,
 		); err != nil {
 			return nil, fmt.Errorf("scan account history row: %w", err)
 		}
 
 		hID, _ := uuid.FromBytes(idBytes)
+		lID, _ := uuid.FromBytes(lBytes)
 		aID, _ := uuid.FromBytes(accBytes)
 		entry := AccountHistory{
 			ID:        hID,
+			LedgerID:  lID,
 			AccountID: aID,
 			Action:    action,
 			Name:      name,
@@ -361,81 +562,52 @@ func (s *Store) GetAccountHistory(ctx context.Context, accountID uuid.UUID) ([]A
 		}
 		history = append(history, entry)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate account history: %w", err)
-	}
-	return history, nil
+	return history, rows.Err()
 }
 
-// GetAccount fetches the current version of an account by name and resolves its parent chain.
-func (s *Store) GetAccount(ctx context.Context, name string) (Account, error) {
-	row := s.db.QueryRowContext(
-		ctx,
-		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
-		 FROM ldg_current_account
-		 WHERE name = ?`,
-		name,
-	)
-	return s.scanAccountWithParent(ctx, row)
-}
-
-func (s *Store) GetAccountByID(ctx context.Context, id uuid.UUID) (Account, error) {
-	row := s.db.QueryRowContext(
-		ctx,
-		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
-		 FROM ldg_current_account
-		 WHERE id = ?`,
-		id[:],
-	)
-	return s.scanAccountWithParent(ctx, row)
-}
-
-func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Account, error) {
-	var idBytes, histIDBytes, parentBytes []byte
-	var name string
-	var createdMS, updatedMS int64
-
-	if err := row.Scan(&idBytes, &histIDBytes, &name, &parentBytes, &createdMS, &updatedMS); err != nil {
-		return Account{}, err
+// GetAccountBalance sums signed amounts for an account in ledgerID, optionally up to asOf.
+func (s *Store) GetAccountBalance(ctx context.Context, ledgerID, accountID uuid.UUID, asOf *time.Time) (decimal.Decimal, error) {
+	query := `
+		SELECT l.amount
+		FROM ldg_transaction_line l
+		JOIN ldg_transaction t ON t.id = l.transaction_id
+		WHERE t.ledger_id = ? AND l.account_id = ?
+	`
+	args := []any{ledgerID[:], accountID[:]}
+	if asOf != nil && !asOf.IsZero() {
+		query += ` AND t.datetime_ms <= ?`
+		args = append(args, asOf.UTC().UnixMilli())
 	}
 
-	id, err := uuid.FromBytes(idBytes)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return Account{}, fmt.Errorf("parse account id: %w", err)
+		return decimal.Zero, fmt.Errorf("query balances: %w", err)
 	}
-	histID, err := uuid.FromBytes(histIDBytes)
-	if err != nil {
-		return Account{}, fmt.Errorf("parse hist id: %w", err)
-	}
+	defer rows.Close()
 
-	acc := Account{
-		ID:        id,
-		HistID:    histID,
-		Name:      name,
-		Time:      time.UnixMilli(createdMS).UTC(),
-		UpdatedAt: time.UnixMilli(updatedMS).UTC(),
-	}
-
-	if len(parentBytes) > 0 {
-		pid, err := uuid.FromBytes(parentBytes)
-		if err != nil {
-			return Account{}, fmt.Errorf("parse parent id: %w", err)
+	total := decimal.Zero
+	for rows.Next() {
+		var amtStr string
+		if err := rows.Scan(&amtStr); err != nil {
+			return decimal.Zero, fmt.Errorf("scan balance line: %w", err)
 		}
-		parent, err := s.GetAccountByID(ctx, pid)
+		amt, err := decimal.NewFromString(amtStr)
 		if err != nil {
-			return Account{}, fmt.Errorf("load parent account: %w", err)
+			return decimal.Zero, fmt.Errorf("parse amount %q: %w", amtStr, err)
 		}
-		acc.Parent = &parent
+		total = total.Add(amt)
 	}
-	return acc, nil
+	return total, rows.Err()
 }
 
-// AddTransactions groups lines by TransactionID (creating a new UUID if missing),
-// verifies double-entry balance (sum of Amount == 0 per transaction), checks that
-// referenced accounts exist in ldg_current_account, and writes everything atomically.
-func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([]Transaction, error) {
+// AddTransactions groups lines by TransactionID, verifies sum(Amount) == 0,
+// validates accounts belong to ledgerID, and writes everything atomically.
+func (s *Store) AddTransactions(ctx context.Context, ledgerID uuid.UUID, lines []TransactionLine) ([]Transaction, error) {
+	if ledgerID == uuid.Nil {
+		return nil, errors.New("ledger ID is required")
+	}
 	if len(lines) == 0 {
-		return nil, errors.New("transactionlines cannot be empty")
+		return nil, errors.New("transaction lines cannot be empty")
 	}
 
 	grouped := make(map[uuid.UUID][]TransactionLine)
@@ -477,7 +649,7 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 			sum = sum.Add(l.Amount)
 		}
 		if !sum.IsZero() {
-			return nil, fmt.Errorf("transaction %s is unbalanced: sum=%s", txID, sum.String())
+			return nil, fmt.Errorf("%w: transaction %s sum=%s", ErrUnbalancedTx, txID, sum.String())
 		}
 
 		head := txLines[0].Transaction
@@ -487,53 +659,68 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 		} else {
 			ts = ts.UTC()
 		}
+		legKind := head.LegKind
+		if legKind == "" {
+			legKind = "POST"
+		}
+		var revBlob any
+		if head.ReversesTxID != nil && *head.ReversesTxID != uuid.Nil {
+			revBlob = (*head.ReversesTxID)[:]
+		}
 
-		_, err := txDB.ExecContext(
+		if _, err := txDB.ExecContext(
 			ctx,
-			`INSERT INTO ldg_transaction (id, ref, description, datetime_ms, year, month)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-			txID[:], head.Ref, head.Description, ts.UnixMilli(), ts.Year(), int(ts.Month()),
-		)
-		if err != nil {
+			`INSERT INTO ldg_transaction
+				(id, ledger_id, ref, external_ref, leg_kind, reverses_tx_id, description, datetime_ms, year, month)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			txID[:], ledgerID[:], head.Ref, head.ExternalRef, legKind, revBlob,
+			head.Description, ts.UnixMilli(), ts.Year(), int(ts.Month()),
+		); err != nil {
 			return nil, fmt.Errorf("insert transaction %s: %w", txID, err)
 		}
 
 		persistedLines := make([]TransactionLine, 0, len(txLines))
 		for _, l := range txLines {
 			var exists int
-			err := txDB.QueryRowContext(
+			if err := txDB.QueryRowContext(
 				ctx,
-				`SELECT 1 FROM ldg_current_account WHERE id = ?`,
-				l.AccountID[:],
-			).Scan(&exists)
-			if err != nil {
-				return nil, fmt.Errorf("account %s not found: %w", l.AccountID, err)
+				`SELECT 1 FROM ldg_current_account WHERE ledger_id = ? AND id = ?`,
+				ledgerID[:], l.AccountID[:],
+			).Scan(&exists); err != nil {
+				return nil, fmt.Errorf("account %s not found in ledger %s: %w", l.AccountID, ledgerID, err)
 			}
 
-			_, err = txDB.ExecContext(
+			if _, err := txDB.ExecContext(
 				ctx,
 				`INSERT INTO ldg_transaction_line (id, transaction_id, account_id, amount, note)
 				 VALUES (?, ?, ?, ?, ?)`,
 				l.ID[:], txID[:], l.AccountID[:], l.Amount.String(), l.Note,
-			)
-			if err != nil {
+			); err != nil {
 				return nil, fmt.Errorf("insert line %s: %w", l.ID, err)
 			}
 			l.Transaction = Transaction{
-				ID:          txID,
-				Ref:         head.Ref,
-				Time:        ts,
-				Description: head.Description,
+				ID:           txID,
+				LedgerID:     ledgerID,
+				Ref:          head.Ref,
+				ExternalRef:  head.ExternalRef,
+				LegKind:      legKind,
+				ReversesTxID: head.ReversesTxID,
+				Time:         ts,
+				Description:  head.Description,
 			}
 			persistedLines = append(persistedLines, l)
 		}
 
 		result = append(result, Transaction{
-			ID:          txID,
-			Ref:         head.Ref,
-			Time:        ts,
-			Description: head.Description,
-			Lines:       persistedLines,
+			ID:           txID,
+			LedgerID:     ledgerID,
+			Ref:          head.Ref,
+			ExternalRef:  head.ExternalRef,
+			LegKind:      legKind,
+			ReversesTxID: head.ReversesTxID,
+			Time:         ts,
+			Description:  head.Description,
+			Lines:        persistedLines,
 		})
 	}
 
@@ -543,19 +730,19 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 	return result, nil
 }
 
-// GetTransactions returns transactions matching optional filters (year > 0, month > 0, accountID != Nil).
-func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID uuid.UUID) ([]Transaction, error) {
+// GetTransactions returns transactions in ledgerID matching optional filters (year > 0, month > 0, accountID != Nil).
+func (s *Store) GetTransactions(ctx context.Context, ledgerID uuid.UUID, year, month int, accountID uuid.UUID) ([]Transaction, error) {
 	query := `
 		SELECT DISTINCT
-			t.id, t.ref, t.description, t.datetime_ms,
+			t.id, t.ledger_id, t.ref, t.external_ref, t.leg_kind, t.reverses_tx_id, t.description, t.datetime_ms,
 			l.id, l.transaction_id, l.account_id, l.amount, l.note,
 			a.id, a.hist_id, a.name, a.parent_id, a.datetime_ms, a.updated_ms
 		FROM ldg_transaction t
 		JOIN ldg_transaction_line l ON l.transaction_id = t.id
-		JOIN ldg_current_account a ON a.id = l.account_id
-		WHERE 1=1
+		JOIN ldg_current_account a ON a.id = l.account_id AND a.ledger_id = t.ledger_id
+		WHERE t.ledger_id = ?
 	`
-	args := make([]any, 0, 3)
+	args := []any{ledgerID[:]}
 
 	if year > 0 {
 		query += ` AND t.year = ?`
@@ -584,13 +771,13 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 	txOrder := make([]uuid.UUID, 0)
 
 	for rows.Next() {
-		var tIDBytes, lIDBytes, lTxIDBytes, lAccIDBytes, aIDBytes, aHistIDBytes, aParentBytes []byte
-		var ref, desc, note, amountStr sql.NullString
+		var tIDBytes, tLedgerBytes, tRevBytes, lIDBytes, lTxIDBytes, lAccIDBytes, aIDBytes, aHistIDBytes, aParentBytes []byte
+		var ref, extRef, legKind, desc, note, amountStr sql.NullString
 		var tMS, aMS, aUpdatedMS int64
 		var accName string
 
 		if err := rows.Scan(
-			&tIDBytes, &ref, &desc, &tMS,
+			&tIDBytes, &tLedgerBytes, &ref, &extRef, &legKind, &tRevBytes, &desc, &tMS,
 			&lIDBytes, &lTxIDBytes, &lAccIDBytes, &amountStr, &note,
 			&aIDBytes, &aHistIDBytes, &accName, &aParentBytes, &aMS, &aUpdatedMS,
 		); err != nil {
@@ -603,6 +790,7 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 		}
 
 		tID, _ := uuid.FromBytes(tIDBytes)
+		tLedgerID, _ := uuid.FromBytes(tLedgerBytes)
 		lID, _ := uuid.FromBytes(lIDBytes)
 		lTxID, _ := uuid.FromBytes(lTxIDBytes)
 		lAccID, _ := uuid.FromBytes(lAccIDBytes)
@@ -611,11 +799,20 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 
 		tx, ok := txMap[tID]
 		if !ok {
+			var revID *uuid.UUID
+			if len(tRevBytes) > 0 {
+				parsed, _ := uuid.FromBytes(tRevBytes)
+				revID = &parsed
+			}
 			tx = &Transaction{
-				ID:          tID,
-				Ref:         ref.String,
-				Description: desc.String,
-				Time:        time.UnixMilli(tMS).UTC(),
+				ID:           tID,
+				LedgerID:     tLedgerID,
+				Ref:          ref.String,
+				ExternalRef:  extRef.String,
+				LegKind:      legKind.String,
+				ReversesTxID: revID,
+				Description:  desc.String,
+				Time:         time.UnixMilli(tMS).UTC(),
 			}
 			txMap[tID] = tx
 			txOrder = append(txOrder, tID)
@@ -623,6 +820,7 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 
 		acc := Account{
 			ID:        aID,
+			LedgerID:  tLedgerID,
 			HistID:    aHistID,
 			Name:      accName,
 			Time:      time.UnixMilli(aMS).UTC(),
@@ -651,33 +849,33 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 	return out, nil
 }
 
-// Reversal creates a compensating transaction that negates every line of txID.
-func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at time.Time) (Transaction, error) {
+// Reversal creates a compensating transaction that preserves ref (transfer_id) and sets leg_kind = 'REVERSAL'.
+func (s *Store) Reversal(ctx context.Context, ledgerID, txID uuid.UUID, reason string, at time.Time) (Transaction, error) {
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
 
 	txRows, err := s.db.QueryContext(
 		ctx,
-		`SELECT t.ref, t.description, l.account_id, l.amount, l.note
+		`SELECT t.ref, t.external_ref, l.account_id, l.amount, l.note
 		 FROM ldg_transaction t
 		 JOIN ldg_transaction_line l ON l.transaction_id = t.id
-		 WHERE t.id = ?`,
-		txID[:],
+		 WHERE t.ledger_id = ? AND t.id = ?`,
+		ledgerID[:], txID[:],
 	)
 	if err != nil {
 		return Transaction{}, fmt.Errorf("load tx for reversal: %w", err)
 	}
 	defer txRows.Close()
 
-	var origRef string
+	var origRef, origExtRef string
 	var revLines []TransactionLine
 	revID := uuid.New()
 
 	for txRows.Next() {
-		var ref, desc, note, amountStr sql.NullString
+		var ref, extRef, note, amountStr sql.NullString
 		var accBytes []byte
-		if err := txRows.Scan(&ref, &desc, &accBytes, &amountStr, &note); err != nil {
+		if err := txRows.Scan(&ref, &extRef, &accBytes, &amountStr, &note); err != nil {
 			return Transaction{}, fmt.Errorf("scan reversal line: %w", err)
 		}
 		amount, err := decimal.NewFromString(amountStr.String)
@@ -685,6 +883,7 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 			return Transaction{}, fmt.Errorf("parse amount %q: %w", amountStr.String, err)
 		}
 		origRef = ref.String
+		origExtRef = extRef.String
 		accID, err := uuid.FromBytes(accBytes)
 		if err != nil {
 			return Transaction{}, fmt.Errorf("parse account id: %w", err)
@@ -696,10 +895,14 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 			Amount:        amount.Neg(),
 			Note:          note.String,
 			Transaction: Transaction{
-				ID:          revID,
-				Ref:         "REV-" + origRef,
-				Time:        at.UTC(),
-				Description: fmt.Sprintf("Reversal of %s: %s", txID.String(), reason),
+				ID:           revID,
+				LedgerID:     ledgerID,
+				Ref:          origRef,
+				ExternalRef:  origExtRef,
+				LegKind:      "REVERSAL",
+				ReversesTxID: &txID,
+				Time:         at.UTC(),
+				Description:  fmt.Sprintf("Reversal of %s: %s", txID.String(), reason),
 			},
 		})
 	}
@@ -707,16 +910,132 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 		return Transaction{}, err
 	}
 	if len(revLines) == 0 {
-		return Transaction{}, fmt.Errorf("transaction %s not found: %w", txID, sql.ErrNoRows)
+		return Transaction{}, fmt.Errorf("transaction %s not found in ledger %s: %w", txID, ledgerID, sql.ErrNoRows)
 	}
 
-	created, err := s.AddTransactions(ctx, revLines)
+	created, err := s.AddTransactions(ctx, ledgerID, revLines)
 	if err != nil {
 		return Transaction{}, err
 	}
 	return created[0], nil
 }
 ```
+
+## Multi-Ledger Router (`router.go`)
+
+```go
+package ledger
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/google/uuid"
+)
+
+// LedgerRouter resolves the backing *Store for a given ledgerID.
+type LedgerRouter interface {
+	StoreFor(ctx context.Context, ledgerID uuid.UUID) (*Store, error)
+	Close() error
+}
+
+// SharedDBRouter routes every ledger to a single SQLite Store (default).
+type SharedDBRouter struct {
+	store *Store
+}
+
+func NewSharedDBRouter(store *Store) *SharedDBRouter {
+	return &SharedDBRouter{store: store}
+}
+
+func (r *SharedDBRouter) StoreFor(_ context.Context, _ uuid.UUID) (*Store, error) {
+	return r.store, nil
+}
+
+func (r *SharedDBRouter) Close() error {
+	return r.store.Close()
+}
+
+// FilePerLedgerRouter resolves each ledger to its own SQLite file using a control DB.
+type FilePerLedgerRouter struct {
+	controlDB *sql.DB
+	mu        sync.RWMutex
+	stores    map[uuid.UUID]*Store
+	openFn    func(ctx context.Context, dbPath string) (*Store, error)
+}
+
+func NewFilePerLedgerRouter(
+	controlDB *sql.DB,
+	openFn func(ctx context.Context, dbPath string) (*Store, error),
+) *FilePerLedgerRouter {
+	return &FilePerLedgerRouter{
+		controlDB: controlDB,
+		stores:    make(map[uuid.UUID]*Store),
+		openFn:    openFn,
+	}
+}
+
+func (r *FilePerLedgerRouter) EnsureLedgerExists(ctx context.Context, ledgerID uuid.UUID) (string, error) {
+	var dbPath string
+	err := r.controlDB.QueryRowContext(
+		ctx,
+		`SELECT db_path FROM ldg_ledger WHERE id = ?`,
+		ledgerID[:],
+	).Scan(&dbPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w: %s", ErrLedgerNotFound, ledgerID)
+	}
+	if err != nil {
+		return "", err
+	}
+	return dbPath, nil
+}
+
+func (r *FilePerLedgerRouter) StoreFor(ctx context.Context, ledgerID uuid.UUID) (*Store, error) {
+	r.mu.RLock()
+	if st, ok := r.stores[ledgerID]; ok {
+		r.mu.RUnlock()
+		return st, nil
+	}
+	r.mu.RUnlock()
+
+	dbPath, err := r.EnsureLedgerExists(ctx, ledgerID)
+	if err != nil {
+		return nil, err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if st, ok := r.stores[ledgerID]; ok {
+		return st, nil
+	}
+	st, err := r.openFn(ctx, dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open ledger db %s: %w", ledgerID, err)
+	}
+	r.stores[ledgerID] = st
+	return st, nil
+}
+
+func (r *FilePerLedgerRouter) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var firstErr error
+	for id, st := range r.stores {
+		if err := st.Close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("close ledger %s: %w", id, err)
+		}
+	}
+	return firstErr
+}
+```
+
+> **Note on future split-DB separation:** SQLite does **not** enforce `FOREIGN KEY` constraints across separate `.db` files even when using `ATTACH DATABASE`. When migrating to `FilePerLedgerRouter`, keep `ldg_ledger` (with `db_path`) and `ldg_cross_ledger_transfer` in a small `control.db`, and store `source_ledger_id` / `target_ledger_id` as plain 16-byte UUID `BLOB`s validated in Go via `EnsureLedgerExists`.
 
 ## Usage Sketch
 
@@ -728,21 +1047,27 @@ if err != nil {
 }
 defer store.Close()
 
-cash, err := store.GetAccount(ctx, "asset")
-revenue, err := store.GetAccount(ctx, "income")
+l, err := store.CreateLedger(ctx, "main", "Main Ledger", "USD")
+if err != nil {
+    panic(err)
+}
+
+cash, err := store.GetAccount(ctx, l.ID, "asset")
+revenue, err := store.GetAccount(ctx, l.ID, "income")
 
 // Rename an account by appending a new history row linked via prev_hist_id
-updatedCash, err := store.UpdateAccount(ctx, cash.ID, "cash_on_hand", nil, "alice", "clarify account name")
-history, err := store.GetAccountHistory(ctx, updatedCash.ID)
+updatedCash, err := store.UpdateAccount(ctx, l.ID, cash.ID, &cash.HistID, "cash_on_hand", nil, "alice", "clarify account name")
+history, err := store.GetAccountHistory(ctx, l.ID, updatedCash.ID)
 
 txID := uuid.New()
+transferRef := uuid.NewString()
 now := time.Now().UTC()
 
-txs, err := store.AddTransactions(ctx, []TransactionLine{
-    {ID: uuid.New(), TransactionID: txID, AccountID: updatedCash.ID, Amount: decimal.RequireFromString("100.00"), Note: "debit", Transaction: Transaction{ID: txID, Ref: "INV-1", Time: now, Description: "Sale"}},
-    {ID: uuid.New(), TransactionID: txID, AccountID: revenue.ID, Amount: decimal.RequireFromString("-100.00"), Note: "credit", Transaction: Transaction{ID: txID, Ref: "INV-1", Time: now, Description: "Sale"}},
+txs, err := store.AddTransactions(ctx, l.ID, []TransactionLine{
+    {ID: uuid.New(), TransactionID: txID, AccountID: updatedCash.ID, Amount: decimal.RequireFromString("100.00"), Note: "debit", Transaction: Transaction{ID: txID, LedgerID: l.ID, Ref: transferRef, ExternalRef: "INV-1", Time: now, Description: "Sale"}},
+    {ID: uuid.New(), TransactionID: txID, AccountID: revenue.ID, Amount: decimal.RequireFromString("-100.00"), Note: "credit", Transaction: Transaction{ID: txID, LedgerID: l.ID, Ref: transferRef, ExternalRef: "INV-1", Time: now, Description: "Sale"}},
 })
-rev, err := store.Reversal(ctx, txs[0].ID, "customer refund", now)
+rev, err := store.Reversal(ctx, l.ID, txs[0].ID, "customer refund", now)
 ```
 
 ---
@@ -840,11 +1165,13 @@ type TransactionLine {
 }
 
 input CreateAccountInput {
+  ledgerID: UUID!
   name: String!
   parentID: UUID
 }
 
 input UpdateAccountInput {
+  ledgerID: UUID!
   accountID: UUID!
   prevHistID: UUID!
   name: String!
@@ -862,21 +1189,22 @@ input TransactionLineInput {
 }
 
 input ReversalInput {
+  ledgerID: UUID!
   transactionID: UUID!
   reason: String!
   at: Time
 }
 
 type Query {
-  account(name: String!): Account
-  accountHistory(accountID: UUID!): [AccountHistory!]!
-  transactions(year: Int, month: Int, accountID: UUID): [Transaction!]!
+  account(ledgerID: UUID!, name: String!): Account
+  accountHistory(ledgerID: UUID!, accountID: UUID!): [AccountHistory!]!
+  transactions(ledgerID: UUID!, year: Int, month: Int, accountID: UUID): [Transaction!]!
 }
 
 type Mutation {
   addAccount(input: CreateAccountInput!): Account!
   updateAccount(input: UpdateAccountInput!): Account!
-  addTransactions(lines: [TransactionLineInput!]!): [Transaction!]!
+  addTransactions(ledgerID: UUID!, lines: [TransactionLineInput!]!): [Transaction!]!
   reverseTransaction(input: ReversalInput!): Transaction!
 }
 ```
@@ -966,13 +1294,13 @@ package graph
 import ledger "github.com/m-rap/ledger-go"
 
 type Resolver struct {
-	Store *ledger.Store
+	Router ledger.LedgerRouter
 }
 ```
 
 ### 5. Generated Resolver Implementations (`graph/schema.resolvers.go`)
 
-After running `go run github.com/99designs/gqlgen generate`, implement the methods in `graph/schema.resolvers.go` (modern `gqlgen` generates `*Resolver` methods rather than separate `queryResolver`/`mutationResolver` structs):
+After running `go run github.com/99designs/gqlgen generate`, implement the methods in `graph/schema.resolvers.go`:
 
 ```go
 package graph
@@ -1021,7 +1349,11 @@ func (r *accountResolver) LatestHistID(ctx context.Context, obj *ledger.Account)
 }
 
 func (r *accountResolver) History(ctx context.Context, obj *ledger.Account) ([]*ledger.AccountHistory, error) {
-	rows, err := r.Store.GetAccountHistory(ctx, obj.ID)
+	store, err := r.Router.StoreFor(ctx, obj.LedgerID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := store.GetAccountHistory(ctx, obj.LedgerID, obj.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1060,8 +1392,12 @@ func (r *accountHistoryResolver) ChangedAt(ctx context.Context, obj *ledger.Acco
 
 // --- Query ---
 
-func (r *queryResolver) Account(ctx context.Context, name string) (*ledger.Account, error) {
-	acc, err := r.Store.GetAccount(ctx, name)
+func (r *queryResolver) Account(ctx context.Context, ledgerID scalars.UUID, name string) (*ledger.Account, error) {
+	store, err := r.Router.StoreFor(ctx, ledgerID.UUID)
+	if err != nil {
+		return nil, err
+	}
+	acc, err := store.GetAccount(ctx, ledgerID.UUID, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1071,8 +1407,12 @@ func (r *queryResolver) Account(ctx context.Context, name string) (*ledger.Accou
 	return &acc, nil
 }
 
-func (r *queryResolver) AccountHistory(ctx context.Context, accountID scalars.UUID) ([]*ledger.AccountHistory, error) {
-	rows, err := r.Store.GetAccountHistory(ctx, accountID.UUID)
+func (r *queryResolver) AccountHistory(ctx context.Context, ledgerID scalars.UUID, accountID scalars.UUID) ([]*ledger.AccountHistory, error) {
+	store, err := r.Router.StoreFor(ctx, ledgerID.UUID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := store.GetAccountHistory(ctx, ledgerID.UUID, accountID.UUID)
 	if err != nil {
 		return nil, err
 	}
@@ -1083,7 +1423,11 @@ func (r *queryResolver) AccountHistory(ctx context.Context, accountID scalars.UU
 	return out, nil
 }
 
-func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int, accountID *scalars.UUID) ([]*ledger.Transaction, error) {
+func (r *queryResolver) Transactions(ctx context.Context, ledgerID scalars.UUID, year *int, month *int, accountID *scalars.UUID) ([]*ledger.Transaction, error) {
+	store, err := r.Router.StoreFor(ctx, ledgerID.UUID)
+	if err != nil {
+		return nil, err
+	}
 	var y, m int
 	var accID uuid.UUID
 	if year != nil {
@@ -1095,7 +1439,7 @@ func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int,
 	if accountID != nil {
 		accID = accountID.UUID
 	}
-	txs, err := r.Store.GetTransactions(ctx, y, m, accID)
+	txs, err := store.GetTransactions(ctx, ledgerID.UUID, y, m, accID)
 	if err != nil {
 		return nil, err
 	}
@@ -1109,15 +1453,20 @@ func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int,
 // --- Mutation ---
 
 func (r *mutationResolver) AddAccount(ctx context.Context, input model.CreateAccountInput) (*ledger.Account, error) {
+	store, err := r.Router.StoreFor(ctx, input.LedgerID.UUID)
+	if err != nil {
+		return nil, err
+	}
 	acc := ledger.Account{
-		ID:   uuid.New(),
-		Name: input.Name,
-		Time: time.Now().UTC(),
+		ID:       uuid.New(),
+		LedgerID: input.LedgerID.UUID,
+		Name:     input.Name,
+		Time:     time.Now().UTC(),
 	}
 	if input.ParentID != nil {
 		acc.Parent = &ledger.Account{ID: input.ParentID.UUID}
 	}
-	created, err := r.Store.AddAccount(ctx, acc)
+	created, err := store.AddAccount(ctx, input.LedgerID.UUID, acc)
 	if err != nil {
 		return nil, err
 	}
@@ -1125,19 +1474,28 @@ func (r *mutationResolver) AddAccount(ctx context.Context, input model.CreateAcc
 }
 
 func (r *mutationResolver) UpdateAccount(ctx context.Context, input model.UpdateAccountInput) (*ledger.Account, error) {
+	store, err := r.Router.StoreFor(ctx, input.LedgerID.UUID)
+	if err != nil {
+		return nil, err
+	}
 	var parentID *uuid.UUID
 	if input.ParentID != nil {
 		id := input.ParentID.UUID
 		parentID = &id
 	}
-	updated, err := r.Store.UpdateAccount(ctx, input.AccountID.UUID, input.Name, parentID, "graphql", "update via api")
+	expectedPrev := input.PrevHistID.UUID
+	updated, err := store.UpdateAccount(ctx, input.LedgerID.UUID, input.AccountID.UUID, &expectedPrev, input.Name, parentID, "graphql", "update via api")
 	if err != nil {
 		return nil, err
 	}
 	return &updated, nil
 }
 
-func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*model.TransactionLineInput) ([]*ledger.Transaction, error) {
+func (r *mutationResolver) AddTransactions(ctx context.Context, ledgerID scalars.UUID, lines []*model.TransactionLineInput) ([]*ledger.Transaction, error) {
+	store, err := r.Router.StoreFor(ctx, ledgerID.UUID)
+	if err != nil {
+		return nil, err
+	}
 	in := make([]ledger.TransactionLine, 0, len(lines))
 	for _, l := range lines {
 		var txID uuid.UUID
@@ -1163,13 +1521,14 @@ func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*model.T
 			Note:          note,
 			Transaction: ledger.Transaction{
 				ID:          txID,
+				LedgerID:    ledgerID.UUID,
 				Ref:         l.Ref,
 				Description: desc,
 				Time:        ts,
 			},
 		})
 	}
-	txs, err := r.Store.AddTransactions(ctx, in)
+	txs, err := store.AddTransactions(ctx, ledgerID.UUID, in)
 	if err != nil {
 		return nil, err
 	}
@@ -1181,11 +1540,15 @@ func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*model.T
 }
 
 func (r *mutationResolver) ReverseTransaction(ctx context.Context, input model.ReversalInput) (*ledger.Transaction, error) {
+	store, err := r.Router.StoreFor(ctx, input.LedgerID.UUID)
+	if err != nil {
+		return nil, err
+	}
 	at := time.Now().UTC()
 	if input.At != nil {
 		at = input.At.Time.UTC()
 	}
-	rev, err := r.Store.Reversal(ctx, input.TransactionID.UUID, input.Reason, at)
+	rev, err := store.Reversal(ctx, input.LedgerID.UUID, input.TransactionID.UUID, input.Reason, at)
 	if err != nil {
 		return nil, err
 	}
@@ -1224,7 +1587,11 @@ func (r *transactionLineResolver) Account(ctx context.Context, obj *ledger.Trans
 		acc := obj.Account
 		return &acc, nil
 	}
-	acc, err := r.Store.GetAccountByID(ctx, obj.AccountID)
+	store, err := r.Router.StoreFor(ctx, obj.Transaction.LedgerID)
+	if err != nil {
+		return nil, err
+	}
+	acc, err := store.GetAccountByID(ctx, obj.Transaction.LedgerID, obj.AccountID)
 	if err != nil {
 		return nil, err
 	}
@@ -1271,10 +1638,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("open db: %v", err)
 	}
-	defer store.Close()
+	router := ledger.NewSharedDBRouter(store)
+	defer router.Close()
 
 	srv := handler.NewDefaultServer(graph.NewExecutableSchema(graph.Config{
-		Resolvers: &graph.Resolver{Store: store},
+		Resolvers: &graph.Resolver{Router: router},
 	}))
 
 	http.Handle("/", playground.Handler("Ledger GraphQL", "/query"))
@@ -1318,6 +1686,7 @@ type AccountDTO struct {
 }
 
 type CreateAccountInput struct {
+	LedgerID string  `json:"ledgerID"`
 	Name     string  `json:"name"`
 	ParentID *string `json:"parentID,omitempty"`
 }
@@ -1388,10 +1757,10 @@ func (c *Client) AddAccount(ctx context.Context, input CreateAccountInput) (*Acc
 	return data.AddAccount, nil
 }
 
-func (c *Client) GetAccount(ctx context.Context, name string) (*AccountDTO, error) {
+func (c *Client) GetAccount(ctx context.Context, ledgerID, name string) (*AccountDTO, error) {
 	const q = `
-		query($name: String!) {
-			account(name: $name) {
+		query($ledgerID: UUID!, $name: String!) {
+			account(ledgerID: $ledgerID, name: $name) {
 				id
 				name
 				latestHistID
@@ -1401,7 +1770,7 @@ func (c *Client) GetAccount(ctx context.Context, name string) (*AccountDTO, erro
 	var data struct {
 		Account *AccountDTO `json:"account"`
 	}
-	if err := c.do(ctx, q, map[string]any{"name": name}, &data); err != nil {
+	if err := c.do(ctx, q, map[string]any{"ledgerID": ledgerID, "name": name}, &data); err != nil {
 		return nil, err
 	}
 	return data.Account, nil
@@ -1427,14 +1796,16 @@ func main() {
 
 	c := client.New("http://localhost:8080/query")
 
+	ledgerID := "<your-ledger-uuid>"
 	created, err := c.AddAccount(ctx, client.CreateAccountInput{
-		Name: "Assets:Cash",
+		LedgerID: ledgerID,
+		Name:     "Assets:Cash",
 	})
 	if err != nil {
 		log.Fatalf("add account: %v", err)
 	}
 
-	fetched, err := c.GetAccount(ctx, created.Name)
+	fetched, err := c.GetAccount(ctx, ledgerID, created.Name)
 	if err != nil {
 		log.Fatalf("get account: %v", err)
 	}
