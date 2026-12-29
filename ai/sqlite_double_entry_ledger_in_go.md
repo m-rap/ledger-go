@@ -36,7 +36,7 @@ import (
 const schemaSQL = `
 PRAGMA foreign_keys = ON;
 
-CREATE TABLE IF NOT EXISTS transaction (
+CREATE TABLE IF NOT EXISTS ldg_transaction (
 	id BLOB PRIMARY KEY,
 	ref TEXT NOT NULL,
 	description TEXT,
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS transaction (
 	month INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS account_history (
+CREATE TABLE IF NOT EXISTS ldg_account_history (
 	id BLOB PRIMARY KEY,
 	account_id BLOB NOT NULL,
 	prev_hist_id BLOB UNIQUE,
@@ -55,10 +55,10 @@ CREATE TABLE IF NOT EXISTS account_history (
 	changed_by TEXT,
 	reason TEXT,
 	datetime_ms INTEGER NOT NULL,
-	FOREIGN KEY (prev_hist_id) REFERENCES account_history(id)
+	FOREIGN KEY (prev_hist_id) REFERENCES ldg_account_history(id)
 );
 
-CREATE VIEW IF NOT EXISTS current_account AS
+CREATE VIEW IF NOT EXISTS ldg_current_account AS
 SELECT
 	h.account_id AS id,
 	h.id AS hist_id,
@@ -67,31 +67,31 @@ SELECT
 	h.parent_id,
 	(
 		SELECT MIN(c.datetime_ms)
-		FROM account_history c
+		FROM ldg_account_history c
 		WHERE c.account_id = h.account_id
 	) AS datetime_ms,
 	h.datetime_ms AS updated_ms
-FROM account_history h
+FROM ldg_account_history h
 WHERE NOT EXISTS (
 	SELECT 1
-	FROM account_history next_h
+	FROM ldg_account_history next_h
 	WHERE next_h.prev_hist_id = h.id
 );
 
-CREATE TABLE IF NOT EXISTS transaction_line (
+CREATE TABLE IF NOT EXISTS ldg_transaction_line (
 	id BLOB PRIMARY KEY,
 	transaction_id BLOB NOT NULL,
 	account_id BLOB NOT NULL,
 	amount TEXT NOT NULL,
 	note TEXT,
-	FOREIGN KEY (transaction_id) REFERENCES transaction(id) ON DELETE CASCADE
+	FOREIGN KEY (transaction_id) REFERENCES ldg_transaction(id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_transaction_year_month ON transaction(year, month);
-CREATE INDEX IF NOT EXISTS idx_line_transaction_id ON transaction_line(transaction_id);
-CREATE INDEX IF NOT EXISTS idx_line_account_id ON transaction_line(account_id);
-CREATE INDEX IF NOT EXISTS idx_account_history_account_id ON account_history(account_id, datetime_ms);
-CREATE INDEX IF NOT EXISTS idx_account_history_prev_hist_id ON account_history(prev_hist_id);
+CREATE INDEX IF NOT EXISTS idx_transaction_year_month ON ldg_transaction(year, month);
+CREATE INDEX IF NOT EXISTS idx_line_transaction_id ON ldg_transaction_line(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_line_account_id ON ldg_transaction_line(account_id);
+CREATE INDEX IF NOT EXISTS idx_account_history_account_id ON ldg_account_history(account_id, datetime_ms);
+CREATE INDEX IF NOT EXISTS idx_account_history_prev_hist_id ON ldg_account_history(prev_hist_id);
 `
 
 type Transaction struct {
@@ -186,7 +186,7 @@ func (s *Store) ensureRootAccount(ctx context.Context, name string, ts time.Time
 	})
 }
 
-// AddAccount appends a CREATE entry to account_history with prev_hist_id = NULL.
+// AddAccount appends a CREATE entry to ldg_account_history with prev_hist_id = NULL.
 func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 	if acc.Name == "" {
 		return Account{}, errors.New("account name is required")
@@ -220,7 +220,7 @@ func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 	var existingID []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT id FROM current_account WHERE name = ? LIMIT 1`,
+		`SELECT id FROM ldg_current_account WHERE name = ? LIMIT 1`,
 		acc.Name,
 	).Scan(&existingID)
 	if err == nil {
@@ -232,7 +232,7 @@ func (s *Store) AddAccount(ctx context.Context, acc Account) (Account, error) {
 
 	_, err = txDB.ExecContext(
 		ctx,
-		`INSERT INTO account_history
+		`INSERT INTO ldg_account_history
 			(id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
 		 VALUES (?, ?, NULL, 'CREATE', ?, ?, 'system', 'initial creation', ?)`,
 		acc.HistID[:], acc.ID[:], acc.Name, parentBlob, acc.Time.UnixMilli(),
@@ -266,7 +266,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 	var prevHistBytes []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT hist_id FROM current_account WHERE id = ?`,
+		`SELECT hist_id FROM ldg_current_account WHERE id = ?`,
 		id[:],
 	).Scan(&prevHistBytes)
 	if err != nil {
@@ -277,7 +277,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 	var conflictID []byte
 	err = txDB.QueryRowContext(
 		ctx,
-		`SELECT id FROM current_account WHERE name = ? AND id != ? LIMIT 1`,
+		`SELECT id FROM ldg_current_account WHERE name = ? AND id != ? LIMIT 1`,
 		newName, id[:],
 	).Scan(&conflictID)
 	if err == nil {
@@ -295,7 +295,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 	histID := uuid.New()
 	_, err = txDB.ExecContext(
 		ctx,
-		`INSERT INTO account_history
+		`INSERT INTO ldg_account_history
 			(id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms)
 		 VALUES (?, ?, ?, 'UPDATE', ?, ?, ?, ?, ?)`,
 		histID[:], id[:], prevHistBytes, newName, newParentBlob, changedBy, reason, now.UnixMilli(),
@@ -308,7 +308,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id uuid.UUID, newName string,
 		return Account{}, fmt.Errorf("commit tx: %w", err)
 	}
 
-	return s.getAccountByID(ctx, id)
+	return s.GetAccountByID(ctx, id)
 }
 
 // GetAccountHistory returns the chronological audit trail for an account.
@@ -316,7 +316,7 @@ func (s *Store) GetAccountHistory(ctx context.Context, accountID uuid.UUID) ([]A
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT id, account_id, prev_hist_id, action, name, parent_id, changed_by, reason, datetime_ms
-		 FROM account_history
+		 FROM ldg_account_history
 		 WHERE account_id = ?
 		 ORDER BY datetime_ms ASC, id ASC`,
 		accountID[:],
@@ -372,18 +372,18 @@ func (s *Store) GetAccount(ctx context.Context, name string) (Account, error) {
 	row := s.db.QueryRowContext(
 		ctx,
 		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
-		 FROM current_account
+		 FROM ldg_current_account
 		 WHERE name = ?`,
 		name,
 	)
 	return s.scanAccountWithParent(ctx, row)
 }
 
-func (s *Store) getAccountByID(ctx context.Context, id uuid.UUID) (Account, error) {
+func (s *Store) GetAccountByID(ctx context.Context, id uuid.UUID) (Account, error) {
 	row := s.db.QueryRowContext(
 		ctx,
 		`SELECT id, hist_id, name, parent_id, datetime_ms, updated_ms
-		 FROM current_account
+		 FROM ldg_current_account
 		 WHERE id = ?`,
 		id[:],
 	)
@@ -421,7 +421,7 @@ func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Accoun
 		if err != nil {
 			return Account{}, fmt.Errorf("parse parent id: %w", err)
 		}
-		parent, err := s.getAccountByID(ctx, pid)
+		parent, err := s.GetAccountByID(ctx, pid)
 		if err != nil {
 			return Account{}, fmt.Errorf("load parent account: %w", err)
 		}
@@ -432,7 +432,7 @@ func (s *Store) scanAccountWithParent(ctx context.Context, row *sql.Row) (Accoun
 
 // AddTransactions groups lines by TransactionID (creating a new UUID if missing),
 // verifies double-entry balance (sum of Amount == 0 per transaction), checks that
-// referenced accounts exist in current_account, and writes everything atomically.
+// referenced accounts exist in ldg_current_account, and writes everything atomically.
 func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([]Transaction, error) {
 	if len(lines) == 0 {
 		return nil, errors.New("transactionlines cannot be empty")
@@ -490,7 +490,7 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 
 		_, err := txDB.ExecContext(
 			ctx,
-			`INSERT INTO transaction (id, ref, description, datetime_ms, year, month)
+			`INSERT INTO ldg_transaction (id, ref, description, datetime_ms, year, month)
 			 VALUES (?, ?, ?, ?, ?, ?)`,
 			txID[:], head.Ref, head.Description, ts.UnixMilli(), ts.Year(), int(ts.Month()),
 		)
@@ -503,7 +503,7 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 			var exists int
 			err := txDB.QueryRowContext(
 				ctx,
-				`SELECT 1 FROM current_account WHERE id = ?`,
+				`SELECT 1 FROM ldg_current_account WHERE id = ?`,
 				l.AccountID[:],
 			).Scan(&exists)
 			if err != nil {
@@ -512,7 +512,7 @@ func (s *Store) AddTransactions(ctx context.Context, lines []TransactionLine) ([
 
 			_, err = txDB.ExecContext(
 				ctx,
-				`INSERT INTO transaction_line (id, transaction_id, account_id, amount, note)
+				`INSERT INTO ldg_transaction_line (id, transaction_id, account_id, amount, note)
 				 VALUES (?, ?, ?, ?, ?)`,
 				l.ID[:], txID[:], l.AccountID[:], l.Amount.String(), l.Note,
 			)
@@ -550,9 +550,9 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 			t.id, t.ref, t.description, t.datetime_ms,
 			l.id, l.transaction_id, l.account_id, l.amount, l.note,
 			a.id, a.hist_id, a.name, a.parent_id, a.datetime_ms, a.updated_ms
-		FROM transaction t
-		JOIN transaction_line l ON l.transaction_id = t.id
-		JOIN current_account a ON a.id = l.account_id
+		FROM ldg_transaction t
+		JOIN ldg_transaction_line l ON l.transaction_id = t.id
+		JOIN ldg_current_account a ON a.id = l.account_id
 		WHERE 1=1
 	`
 	args := make([]any, 0, 3)
@@ -567,7 +567,7 @@ func (s *Store) GetTransactions(ctx context.Context, year, month int, accountID 
 	}
 	if accountID != uuid.Nil {
 		query += ` AND EXISTS (
-			SELECT 1 FROM transaction_line l2
+			SELECT 1 FROM ldg_transaction_line l2
 			WHERE l2.transaction_id = t.id AND l2.account_id = ?
 		)`
 		args = append(args, accountID[:])
@@ -660,8 +660,8 @@ func (s *Store) Reversal(ctx context.Context, txID uuid.UUID, reason string, at 
 	txRows, err := s.db.QueryContext(
 		ctx,
 		`SELECT t.ref, t.description, l.account_id, l.amount, l.note
-		 FROM transaction t
-		 JOIN transaction_line l ON l.transaction_id = t.id
+		 FROM ldg_transaction t
+		 JOIN ldg_transaction_line l ON l.transaction_id = t.id
 		 WHERE t.id = ?`,
 		txID[:],
 	)
@@ -754,6 +754,8 @@ A GraphQL layer built with **`gqlgen`** (`github.com/99designs/gqlgen`), using c
 ### 1. `gqlgen.yml`
 
 ```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/99designs/gqlgen/master/graphql/schema.json
+
 schema:
   - graph/schema.graphqls
 
@@ -771,16 +773,15 @@ resolver:
   package: graph
   filename_template: "{name}.resolvers.go"
 
+autobind: []
+
 models:
   UUID:
-    model:
-      - github.com/google/uuid.UUID
+    model: github.com/m-rap/ledger-go/graph/scalars.UUID
   Decimal:
-    model:
-      - github.com/shopspring/decimal.Decimal
+    model: github.com/m-rap/ledger-go/graph/scalars.Decimal
   Time:
-    model:
-      - time.Time
+    model: github.com/m-rap/ledger-go/graph/scalars.Time
   Account:
     model:
       - github.com/m-rap/ledger-go.Account
@@ -880,10 +881,10 @@ type Mutation {
 }
 ```
 
-### 3. Custom Scalars (`graph/scalars.go`)
+### 3. Custom Scalars (`graph/scalars/scalars.go`)
 
 ```go
-package graph
+package scalars
 
 import (
 	"fmt"
@@ -896,48 +897,65 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-func MarshalUUID(id uuid.UUID) graphql.Marshaler {
-	return graphql.WriterFunc(func(w io.Writer) {
-		_, _ = io.WriteString(w, strconv.Quote(id.String()))
-	})
-}
+type UUID struct{ uuid.UUID }
 
-func UnmarshalUUID(v any) (uuid.UUID, error) {
+func (u *UUID) UnmarshalGQL(v any) error {
 	s, ok := v.(string)
 	if !ok {
-		return uuid.Nil, fmt.Errorf("UUID must be a string, got %T", v)
+		return fmt.Errorf("UUID must be a string, got %T", v)
 	}
-	return uuid.Parse(s)
-}
-
-func MarshalDecimal(d decimal.Decimal) graphql.Marshaler {
-	return graphql.WriterFunc(func(w io.Writer) {
-		_, _ = io.WriteString(w, strconv.Quote(d.String()))
-	})
-}
-
-func UnmarshalDecimal(v any) (decimal.Decimal, error) {
-	switch val := v.(type) {
-	case string:
-		return decimal.NewFromString(val)
-	default:
-		return decimal.Zero, fmt.Errorf("Decimal must be a string, got %T", v)
+	parsed, err := uuid.Parse(s)
+	if err != nil {
+		return err
 	}
+	u.UUID = parsed
+	return nil
 }
 
-func MarshalTime(t time.Time) graphql.Marshaler {
-	return graphql.WriterFunc(func(w io.Writer) {
-		_, _ = io.WriteString(w, strconv.Quote(t.UTC().Format(time.RFC3339Nano)))
-	})
+func (u UUID) MarshalGQL(w io.Writer) {
+	_, _ = io.WriteString(w, strconv.Quote(u.String()))
 }
 
-func UnmarshalTime(v any) (time.Time, error) {
+type Decimal struct{ decimal.Decimal }
+
+func (d *Decimal) UnmarshalGQL(v any) error {
 	s, ok := v.(string)
 	if !ok {
-		return time.Time{}, fmt.Errorf("Time must be an RFC3339 string, got %T", v)
+		return fmt.Errorf("Decimal must be a string, got %T", v)
 	}
-	return time.Parse(time.RFC3339Nano, s)
+	parsed, err := decimal.NewFromString(s)
+	if err != nil {
+		return err
+	}
+	d.Decimal = parsed
+	return nil
 }
+
+func (d Decimal) MarshalGQL(w io.Writer) {
+	_, _ = io.WriteString(w, strconv.Quote(d.String()))
+}
+
+type Time struct{ time.Time }
+
+func (t *Time) UnmarshalGQL(v any) error {
+	s, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("Time must be an RFC3339 string, got %T", v)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return err
+	}
+	t.Time = parsed.UTC()
+	return nil
+}
+
+func (t Time) MarshalGQL(w io.Writer) {
+	_, _ = io.WriteString(w, strconv.Quote(t.UTC().Format(time.RFC3339Nano)))
+}
+
+// Keep graphql.Marshaler compatibility if referenced directly.
+var _ graphql.Marshaler = UUID{}
 ```
 
 ### 4. Resolver Root (`graph/resolver.go`)
@@ -968,11 +986,81 @@ import (
 	"github.com/google/uuid"
 	ledger "github.com/m-rap/ledger-go"
 	"github.com/m-rap/ledger-go/graph/model"
+	"github.com/m-rap/ledger-go/graph/scalars"
 )
 
-// Queries
+func toUUIDPtr(id uuid.UUID) *scalars.UUID {
+	v := scalars.UUID{UUID: id}
+	return &v
+}
 
-func (r *Resolver) Account(ctx context.Context, name string) (*ledger.Account, error) {
+func toUUIDPtrOrNil(id *uuid.UUID) *scalars.UUID {
+	if id == nil {
+		return nil
+	}
+	return toUUIDPtr(*id)
+}
+
+func toTimePtr(t time.Time) *scalars.Time {
+	v := scalars.Time{Time: t.UTC()}
+	return &v
+}
+
+// --- Account ---
+
+func (r *accountResolver) ID(ctx context.Context, obj *ledger.Account) (*scalars.UUID, error) {
+	return toUUIDPtr(obj.ID), nil
+}
+
+func (r *accountResolver) Time(ctx context.Context, obj *ledger.Account) (*scalars.Time, error) {
+	return toTimePtr(obj.Time), nil
+}
+
+func (r *accountResolver) LatestHistID(ctx context.Context, obj *ledger.Account) (*scalars.UUID, error) {
+	return toUUIDPtr(obj.HistID), nil
+}
+
+func (r *accountResolver) History(ctx context.Context, obj *ledger.Account) ([]*ledger.AccountHistory, error) {
+	rows, err := r.Store.GetAccountHistory(ctx, obj.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*ledger.AccountHistory, len(rows))
+	for i := range rows {
+		out[i] = &rows[i]
+	}
+	return out, nil
+}
+
+// --- AccountHistory ---
+
+func (r *accountHistoryResolver) ID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error) {
+	return toUUIDPtr(obj.ID), nil
+}
+
+func (r *accountHistoryResolver) AccountID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error) {
+	return toUUIDPtr(obj.AccountID), nil
+}
+
+func (r *accountHistoryResolver) PrevHistID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error) {
+	return toUUIDPtrOrNil(obj.PrevHistID), nil
+}
+
+func (r *accountHistoryResolver) Op(ctx context.Context, obj *ledger.AccountHistory) (string, error) {
+	return obj.Action, nil
+}
+
+func (r *accountHistoryResolver) ParentID(ctx context.Context, obj *ledger.AccountHistory) (*scalars.UUID, error) {
+	return toUUIDPtrOrNil(obj.ParentID), nil
+}
+
+func (r *accountHistoryResolver) ChangedAt(ctx context.Context, obj *ledger.AccountHistory) (*scalars.Time, error) {
+	return toTimePtr(obj.Time), nil
+}
+
+// --- Query ---
+
+func (r *queryResolver) Account(ctx context.Context, name string) (*ledger.Account, error) {
 	acc, err := r.Store.GetAccount(ctx, name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -983,11 +1071,19 @@ func (r *Resolver) Account(ctx context.Context, name string) (*ledger.Account, e
 	return &acc, nil
 }
 
-func (r *Resolver) AccountHistory(ctx context.Context, accountID uuid.UUID) ([]ledger.AccountHistory, error) {
-	return r.Store.GetAccountHistory(ctx, accountID)
+func (r *queryResolver) AccountHistory(ctx context.Context, accountID scalars.UUID) ([]*ledger.AccountHistory, error) {
+	rows, err := r.Store.GetAccountHistory(ctx, accountID.UUID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*ledger.AccountHistory, len(rows))
+	for i := range rows {
+		out[i] = &rows[i]
+	}
+	return out, nil
 }
 
-func (r *Resolver) Transactions(ctx context.Context, year *int, month *int, accountID *uuid.UUID) ([]ledger.Transaction, error) {
+func (r *queryResolver) Transactions(ctx context.Context, year *int, month *int, accountID *scalars.UUID) ([]*ledger.Transaction, error) {
 	var y, m int
 	var accID uuid.UUID
 	if year != nil {
@@ -997,21 +1093,29 @@ func (r *Resolver) Transactions(ctx context.Context, year *int, month *int, acco
 		m = *month
 	}
 	if accountID != nil {
-		accID = *accountID
+		accID = accountID.UUID
 	}
-	return r.Store.GetTransactions(ctx, y, m, accID)
+	txs, err := r.Store.GetTransactions(ctx, y, m, accID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*ledger.Transaction, len(txs))
+	for i := range txs {
+		out[i] = &txs[i]
+	}
+	return out, nil
 }
 
-// Mutations
+// --- Mutation ---
 
-func (r *Resolver) AddAccount(ctx context.Context, input model.CreateAccountInput) (*ledger.Account, error) {
+func (r *mutationResolver) AddAccount(ctx context.Context, input model.CreateAccountInput) (*ledger.Account, error) {
 	acc := ledger.Account{
 		ID:   uuid.New(),
 		Name: input.Name,
 		Time: time.Now().UTC(),
 	}
 	if input.ParentID != nil {
-		acc.Parent = &ledger.Account{ID: *input.ParentID}
+		acc.Parent = &ledger.Account{ID: input.ParentID.UUID}
 	}
 	created, err := r.Store.AddAccount(ctx, acc)
 	if err != nil {
@@ -1020,24 +1124,29 @@ func (r *Resolver) AddAccount(ctx context.Context, input model.CreateAccountInpu
 	return &created, nil
 }
 
-func (r *Resolver) UpdateAccount(ctx context.Context, input model.UpdateAccountInput) (*ledger.Account, error) {
-	updated, err := r.Store.UpdateAccount(ctx, input.AccountID, input.Name, input.ParentID, "graphql", "update via api")
+func (r *mutationResolver) UpdateAccount(ctx context.Context, input model.UpdateAccountInput) (*ledger.Account, error) {
+	var parentID *uuid.UUID
+	if input.ParentID != nil {
+		id := input.ParentID.UUID
+		parentID = &id
+	}
+	updated, err := r.Store.UpdateAccount(ctx, input.AccountID.UUID, input.Name, parentID, "graphql", "update via api")
 	if err != nil {
 		return nil, err
 	}
 	return &updated, nil
 }
 
-func (r *Resolver) AddTransactions(ctx context.Context, lines []*model.TransactionLineInput) ([]ledger.Transaction, error) {
+func (r *mutationResolver) AddTransactions(ctx context.Context, lines []*model.TransactionLineInput) ([]*ledger.Transaction, error) {
 	in := make([]ledger.TransactionLine, 0, len(lines))
 	for _, l := range lines {
 		var txID uuid.UUID
 		if l.TransactionID != nil {
-			txID = *l.TransactionID
+			txID = l.TransactionID.UUID
 		}
 		ts := time.Now().UTC()
 		if l.Time != nil {
-			ts = l.Time.UTC()
+			ts = l.Time.Time.UTC()
 		}
 		var desc, note string
 		if l.Description != nil {
@@ -1049,8 +1158,8 @@ func (r *Resolver) AddTransactions(ctx context.Context, lines []*model.Transacti
 		in = append(in, ledger.TransactionLine{
 			ID:            uuid.New(),
 			TransactionID: txID,
-			AccountID:     l.AccountID,
-			Amount:        l.Amount,
+			AccountID:     l.AccountID.UUID,
+			Amount:        l.Amount.Decimal,
 			Note:          note,
 			Transaction: ledger.Transaction{
 				ID:          txID,
@@ -1060,25 +1169,85 @@ func (r *Resolver) AddTransactions(ctx context.Context, lines []*model.Transacti
 			},
 		})
 	}
-	return r.Store.AddTransactions(ctx, in)
+	txs, err := r.Store.AddTransactions(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*ledger.Transaction, len(txs))
+	for i := range txs {
+		out[i] = &txs[i]
+	}
+	return out, nil
 }
 
-func (r *Resolver) ReverseTransaction(ctx context.Context, input model.ReversalInput) (*ledger.Transaction, error) {
+func (r *mutationResolver) ReverseTransaction(ctx context.Context, input model.ReversalInput) (*ledger.Transaction, error) {
 	at := time.Now().UTC()
 	if input.At != nil {
-		at = input.At.UTC()
+		at = input.At.Time.UTC()
 	}
-	rev, err := r.Store.Reversal(ctx, input.TransactionID, input.Reason, at)
+	rev, err := r.Store.Reversal(ctx, input.TransactionID.UUID, input.Reason, at)
 	if err != nil {
 		return nil, err
 	}
 	return &rev, nil
 }
 
-// Field resolver for Account.history
-func (r *Resolver) History(ctx context.Context, obj *ledger.Account) ([]ledger.AccountHistory, error) {
-	return r.Store.GetAccountHistory(ctx, obj.ID)
+// --- Transaction & TransactionLine ---
+
+func (r *transactionResolver) ID(ctx context.Context, obj *ledger.Transaction) (*scalars.UUID, error) {
+	return toUUIDPtr(obj.ID), nil
 }
+
+func (r *transactionResolver) Time(ctx context.Context, obj *ledger.Transaction) (*scalars.Time, error) {
+	return toTimePtr(obj.Time), nil
+}
+
+func (r *transactionLineResolver) ID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error) {
+	return toUUIDPtr(obj.ID), nil
+}
+
+func (r *transactionLineResolver) TransactionID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error) {
+	return toUUIDPtr(obj.TransactionID), nil
+}
+
+func (r *transactionLineResolver) AccountID(ctx context.Context, obj *ledger.TransactionLine) (*scalars.UUID, error) {
+	return toUUIDPtr(obj.AccountID), nil
+}
+
+func (r *transactionLineResolver) Amount(ctx context.Context, obj *ledger.TransactionLine) (*scalars.Decimal, error) {
+	v := scalars.Decimal{Decimal: obj.Amount}
+	return &v, nil
+}
+
+func (r *transactionLineResolver) Account(ctx context.Context, obj *ledger.TransactionLine) (*ledger.Account, error) {
+	if obj.Account.ID != uuid.Nil {
+		acc := obj.Account
+		return &acc, nil
+	}
+	acc, err := r.Store.GetAccountByID(ctx, obj.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	return &acc, nil
+}
+
+// --- Resolver factories ---
+
+func (r *Resolver) Account() AccountResolver                 { return &accountResolver{r} }
+func (r *Resolver) AccountHistory() AccountHistoryResolver   { return &accountHistoryResolver{r} }
+func (r *Resolver) Mutation() MutationResolver               { return &mutationResolver{r} }
+func (r *Resolver) Query() QueryResolver                     { return &queryResolver{r} }
+func (r *Resolver) Transaction() TransactionResolver         { return &transactionResolver{r} }
+func (r *Resolver) TransactionLine() TransactionLineResolver { return &transactionLineResolver{r} }
+
+type (
+	accountResolver         struct{ *Resolver }
+	accountHistoryResolver  struct{ *Resolver }
+	mutationResolver        struct{ *Resolver }
+	queryResolver           struct{ *Resolver }
+	transactionResolver     struct{ *Resolver }
+	transactionLineResolver struct{ *Resolver }
+)
 ```
 
 ### 6. HTTP Server (`cmd/server/main.go`)
@@ -1113,6 +1282,164 @@ func main() {
 
 	log.Println("GraphQL server listening on :8080")
 	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+```
+
+### 7. HTTP Client (`client/client.go`)
+
+```go
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+type Client struct {
+	Endpoint   string
+	HTTPClient *http.Client
+}
+
+func New(endpoint string) *Client {
+	return &Client{
+		Endpoint:   endpoint,
+		HTTPClient: &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+type AccountDTO struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	LatestHistID *string `json:"latestHistID,omitempty"`
+}
+
+type CreateAccountInput struct {
+	Name     string  `json:"name"`
+	ParentID *string `json:"parentID,omitempty"`
+}
+
+type gqlRequest struct {
+	Query     string         `json:"query"`
+	Variables map[string]any `json:"variables,omitempty"`
+}
+
+type gqlResponse[T any] struct {
+	Data   T `json:"data"`
+	Errors []struct {
+		Message string `json:"message"`
+	} `json:"errors"`
+}
+
+func (c *Client) do(ctx context.Context, query string, vars map[string]any, out any) error {
+	payload, err := json.Marshal(gqlRequest{Query: query, Variables: vars})
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("graphql http status %d", resp.StatusCode)
+	}
+
+	var decoded gqlResponse[json.RawMessage]
+	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		return err
+	}
+	if len(decoded.Errors) > 0 {
+		return fmt.Errorf("graphql error: %s", decoded.Errors[0].Message)
+	}
+	if out != nil && len(decoded.Data) > 0 {
+		return json.Unmarshal(decoded.Data, out)
+	}
+	return nil
+}
+
+func (c *Client) AddAccount(ctx context.Context, input CreateAccountInput) (*AccountDTO, error) {
+	const q = `
+		mutation($input: CreateAccountInput!) {
+			addAccount(input: $input) {
+				id
+				name
+				latestHistID
+			}
+		}
+	`
+	var data struct {
+		AddAccount *AccountDTO `json:"addAccount"`
+	}
+	if err := c.do(ctx, q, map[string]any{"input": input}, &data); err != nil {
+		return nil, err
+	}
+	return data.AddAccount, nil
+}
+
+func (c *Client) GetAccount(ctx context.Context, name string) (*AccountDTO, error) {
+	const q = `
+		query($name: String!) {
+			account(name: $name) {
+				id
+				name
+				latestHistID
+			}
+		}
+	`
+	var data struct {
+		Account *AccountDTO `json:"account"`
+	}
+	if err := c.do(ctx, q, map[string]any{"name": name}, &data); err != nil {
+		return nil, err
+	}
+	return data.Account, nil
+}
+```
+
+### 8. HTTP Client CMD (`cmd/client/main.go`)
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/m-rap/ledger-go/client"
+)
+
+func main() {
+	ctx := context.Background()
+	defer ctx.Done()
+
+	c := client.New("http://localhost:8080/query")
+
+	created, err := c.AddAccount(ctx, client.CreateAccountInput{
+		Name: "Assets:Cash",
+	})
+	if err != nil {
+		log.Fatalf("add account: %v", err)
+	}
+
+	fetched, err := c.GetAccount(ctx, created.Name)
+	if err != nil {
+		log.Fatalf("get account: %v", err)
+	}
+
+	fmt.Printf("fetched %s %s\n", fetched.ID, fetched.Name)
 }
 ```
 
